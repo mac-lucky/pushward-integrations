@@ -407,12 +407,17 @@ func TestCodeAndQueueWireNames(t *testing.T) {
 		want []string
 	}{
 		"Content code": {
-			Content{Template: TemplateCode, Code: "482 913", QR: "P|486|482913", Sensitive: BoolPtr(false)},
+			Content{Template: TemplateCode, Code: "482 913", QR: StringPtr("P|486|482913"), Sensitive: BoolPtr(false)},
 			[]string{`"template":"code"`, `"code":"482 913"`, `"qr":"P|486|482913"`, `"sensitive":false`},
 		},
+		// A new code replaces the stored qr and end_date only when it sends them.
+		"Content code rotation": {
+			Content{Template: TemplateCode, Code: "735190", QR: StringPtr(""), EndDate: Int64Ptr(1800000000)},
+			[]string{`"code":"735190"`, `"qr":""`, `"end_date":1800000000`},
+		},
 		"ContentPatch code": {
-			ContentPatch{Code: StringPtr("735190"), QR: StringPtr(""), Sensitive: BoolPtr(true)},
-			[]string{`"code":"735190"`, `"qr":""`, `"sensitive":true`},
+			ContentPatch{Code: StringPtr("735190"), QR: StringPtr(""), EndDate: Int64Ptr(1800000000), Sensitive: BoolPtr(true)},
+			[]string{`"code":"735190"`, `"qr":""`, `"end_date":1800000000`, `"sensitive":true`},
 		},
 		"Content queue": {
 			Content{Template: TemplateQueue, Rows: rows, RowProgress: QueueRowProgressRing, Order: QueueOrderStatus, AutoEnd: BoolPtr(false)},

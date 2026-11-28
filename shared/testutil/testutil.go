@@ -1,6 +1,7 @@
 package testutil
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -493,6 +494,9 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 	// template is still validated against the template the activity has.
 	// Guarded by mu.
 	activities := make(map[string]map[string]any)
+	// names is each slug's activity name, the state of a sensitive code card
+	// without a subtitle. Guarded by mu.
+	names := make(map[string]string)
 	// receipts holds the acknowledged sends by notification id, and lastID
 	// is the id of the latest accepted send. Guarded by mu.
 	receipts := make(map[int64]*mockReceipt)
@@ -533,6 +537,7 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 			action = "updated"
 		}
 		activities[req.Slug] = map[string]any{}
+		names[req.Slug] = req.Name
 		mu.Unlock()
 		w.Header().Set("X-Resource-Action", action)
 		w.WriteHeader(http.StatusCreated)
@@ -646,6 +651,9 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 			if _, ok := merged[k]; ok {
 				merged[k] = v
 			}
+		}
+		if tmpl == pushward.TemplateCode && content.Sensitive {
+			content.State = cmp.Or(content.Subtitle, names[slug])
 		}
 		switch tmpl {
 		case pushward.TemplateChecklist, pushward.TemplateCode, pushward.TemplateQueue:
@@ -1309,7 +1317,7 @@ func validateContent(c *apiContent) error {
 		}
 	case pushward.TemplateCode:
 		// start_date is the server's too. A sensitive card's state is the
-		// subtitle or the activity name there; the mock keeps the code.
+		// subtitle or the activity name, which the PATCH handler writes.
 		c.Progress, c.State, c.StartDate = 0, c.Code, nil
 	}
 	if c.Progress < 0 || c.Progress > 1 {

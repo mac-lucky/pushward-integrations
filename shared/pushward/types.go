@@ -507,7 +507,9 @@ type Content struct {
 	// most 5); gauge takes them too, at most 4: exactly one inside
 	// MinValue..MaxValue is drawn as a target next to the value (do not repeat
 	// it in State), two or more as zone marks only, and one outside the range
-	// is accepted and not drawn.
+	// is accepted and not drawn. Omitted Thresholds keep the stored set and
+	// the null that clears it is unreachable here, so to take a gauge's target
+	// away send one threshold outside the range.
 	Scale      string                    `json:"scale,omitempty"`
 	Decimals   *int                      `json:"decimals,omitempty"`
 	Smoothing  *bool                     `json:"smoothing,omitempty"`
@@ -610,9 +612,16 @@ type Content struct {
 	// are a 422 here. Progress, State, StartDate and LiveProgress are filled by
 	// the server for older app builds, so leave them unset. Code, QR and
 	// Sensitive on any other template are a 422.
-	Code      string `json:"code,omitempty"`
-	QR        string `json:"qr,omitempty"`
-	Sensitive *bool  `json:"sensitive,omitempty"`
+	//
+	// QR and EndDate are kept until replaced, on UpdateActivity as on
+	// PatchActivity, so a new code sent alone shows the old QR and ends at the
+	// old expiry. Send both with every code, QR as StringPtr("") when the new
+	// code has none. EndDate cannot be removed (that takes the null this
+	// client cannot send), so a code with no deadline after one with a
+	// deadline goes on a new slug.
+	Code      string  `json:"code,omitempty"`
+	QR        *string `json:"qr,omitempty"`
+	Sensitive *bool   `json:"sensitive,omitempty"`
 
 	// Queue template: 1-8 Rows, replaced as a whole on each update, each with
 	// its own status, progress and value. RowProgress and Order are the
@@ -620,8 +629,9 @@ type Content struct {
 	// (the mean: done 1, pending 0, otherwise the row's progress or 0) and
 	// State ("3 of 7", the done count). Once every row is done it ends the
 	// activity a few seconds later unless AutoEnd (above) is false. An update
-	// that changes only rows' Progress or Value is a low-priority push. One
-	// button (URLAction) fits under the rows; Alarm, LiveProgress, the board,
+	// that changes only rows' Progress or Value is a low-priority push.
+	// URLAction and SecondaryURLAction draw as one button row under the rows,
+	// which drop a row to fit; Alarm, LiveProgress, the board,
 	// log, checklist and image fields are a 422 here. Rows, RowProgress and
 	// Order on any other template are a 422.
 	Rows        []QueueRow       `json:"rows,omitempty"`
@@ -831,7 +841,8 @@ type ContentPatch struct {
 
 	// Code template. Same rules as the matching Content fields: leave State,
 	// Progress, StartDate and LiveProgress unset on a code card, the server
-	// fills them.
+	// fills them. A new code keeps the stored QR and EndDate, so send them
+	// with it (QR as StringPtr("") to drop the QR).
 	Code      *string `json:"code,omitempty"`
 	QR        *string `json:"qr,omitempty"`
 	Sensitive *bool   `json:"sensitive,omitempty"`

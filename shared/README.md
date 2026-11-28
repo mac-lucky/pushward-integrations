@@ -250,14 +250,28 @@ client.UpdateActivity(ctx, "locker", pushward.UpdateRequest{
     Content: pushward.Content{
         Template: pushward.TemplateCode,
         Code:     "482 913",
-        QR:       "P|48600100200|482913",
+        QR:       pushward.StringPtr("P|00000000000|482913"),
         Subtitle: "Locker WAW123M",
         EndDate:  &end,
     },
 })
 ```
 
-**Queue template:** up to 8 rows that each have their own state, for a download queue or a set of parallel CI jobs. A `QueueRow` has a `label` (1-40 runes), a `status` (`QueueRowActive` when omitted, `Pending`, `Done` or `Failed`), an optional `progress` 0..1 drawn on active and failed rows, and a `value` of at most 16 runes for a speed or a size. Rows are replaced as a whole on every write. `RowProgress` is `bar` (the default, three rows fit) or `ring` (four), and `Order: pushward.QueueOrderStatus` sorts failed rows first, then active, pending and done, keeping your order inside each group. The server fills `progress` (the mean over the rows) and `state` ("3 of 7") and ends the activity a few seconds after the last row is done; a failed row never counts as done, and `AutoEnd: pushward.BoolPtr(false)` keeps a finished queue open, as on a checklist. A patch that changes only rows' `progress` or `value` goes out as a low-priority push. One button (`url_action`) fits under the rows. `alarm`, `live_progress`, the board, log, checklist and image fields are a 422, and so are `rows`, `row_progress` and `order` on any other template.
+The server keeps `qr` and `end_date` until you replace them, so a new code sent on its own keeps the old QR and still ends at the old expiry. Send both with every code, `qr` as `StringPtr("")` when the new code has none:
+
+```go
+client.PatchActivity(ctx, "locker", pushward.PatchRequest{
+    Content: &pushward.ContentPatch{
+        Code:    pushward.StringPtr("735 190"),
+        QR:      pushward.StringPtr(""),
+        EndDate: pushward.Int64Ptr(time.Now().Add(24 * time.Hour).Unix()),
+    },
+})
+```
+
+`end_date` can't be removed (that needs a null, which this client can't send), so a code with no deadline that follows one with a deadline goes on a new slug.
+
+**Queue template:** up to 8 rows that each have their own state, for a download queue or a set of parallel CI jobs. A `QueueRow` has a `label` (1-40 runes), a `status` (`QueueRowActive` when omitted, `Pending`, `Done` or `Failed`), an optional `progress` 0..1 drawn on active and failed rows, and a `value` of at most 16 runes for a speed or a size. Rows are replaced as a whole on every write. `RowProgress` is `bar` (the default, three rows fit) or `ring` (four), and `Order: pushward.QueueOrderStatus` sorts failed rows first, then active, pending and done, keeping your order inside each group. The server fills `progress` (the mean over the rows) and `state` ("3 of 7") and ends the activity a few seconds after the last row is done; a failed row never counts as done, and `AutoEnd: pushward.BoolPtr(false)` keeps a finished queue open, as on a checklist. A patch that changes only rows' `progress` or `value` goes out as a low-priority push. `url_action` and `secondary_url_action` draw as one button row under the rows, which drop a row to fit. `alarm`, `live_progress`, the board, log, checklist and image fields are a 422, and so are `rows`, `row_progress` and `order` on any other template.
 
 ```go
 client.UpdateActivity(ctx, "downloads", pushward.UpdateRequest{
@@ -273,7 +287,7 @@ client.UpdateActivity(ctx, "downloads", pushward.UpdateRequest{
 })
 ```
 
-**Gauge thresholds:** `gauge` takes `Thresholds` too, at most 4 (timeline keeps its 5). Exactly one threshold inside `min_value..max_value` is drawn as a target next to the value ("19.5 -> 21"), so don't repeat it in `state`; two or more are drawn as zone marks only. A threshold outside the range is accepted and not drawn.
+**Gauge thresholds:** `gauge` takes `Thresholds` too, at most 4 (timeline keeps its 5). Exactly one threshold inside `min_value..max_value` is drawn as a target next to the value ("19.5 -> 21"), so don't repeat it in `state`; two or more are drawn as zone marks only. A threshold outside the range is accepted and not drawn. Leaving `Thresholds` out keeps the stored ones, and the null that clears them can't be sent from this client, so to take the target away send a single threshold outside `min_value..max_value`.
 
 **Widget segments and checks:** `Segments` (2-10) cuts a `progress` widget's bar, or a `gauge` widget's ring in place of its four quarters, into that many equal parts. `Checks` is a `status` widget's row of marks: 1-20 `WidgetCheck`s with a `label` (1-32 runes, read by VoiceOver and TalkBack and listed in the app, not drawn) and a required `severity` (`info`, `warning`, `critical` or `success`, lowercase), kept in the order sent. Set `StaleAfter` with checks so a source that goes quiet shows as stale. Either field on another template is a 422. On a PATCH that moves a widget holding one of them to another template the server wants an explicit null, which this client can't send: `CreateWidget` replaces the whole content instead.
 

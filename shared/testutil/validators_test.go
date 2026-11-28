@@ -1426,7 +1426,7 @@ func TestValidateCode(t *testing.T) {
 		body       string
 		wantStatus int
 	}{
-		{"happy path", code(`"code":"482 913","qr":"P|48600100200|482913","subtitle":"Locker WAW123M","icon":"shippingbox.fill","end_date":1800000000,"tap_action":{"url":"https://example.com"}`), 200},
+		{"happy path", code(`"code":"482 913","qr":"P|00000000000|482913","subtitle":"Locker WAW123M","icon":"shippingbox.fill","end_date":1800000000,"tap_action":{"url":"https://example.com"}`), 200},
 		{"sensitive", code(`"code":"482913","sensitive":true`), 200},
 		{"sensitive false", code(`"code":"482913","sensitive":false`), 200},
 		{"code of 16 runes", withCode(strings.Repeat("\u00e9", 16)), 200},
@@ -1665,12 +1665,17 @@ func TestCodeAndQueueClient(t *testing.T) {
 	}
 	end := time.Now().Add(10 * time.Minute).Unix()
 	if err := c.UpdateActivity(ctx, "locker", pushward.UpdateRequest{State: pushward.StateOngoing, Content: pushward.Content{
-		Template: pushward.TemplateCode, Code: "482 913", QR: "P|486|482913", Sensitive: pushward.BoolPtr(true), EndDate: &end,
+		Template: pushward.TemplateCode, Code: "482 913", QR: pushward.StringPtr("P|486|482913"), Sensitive: pushward.BoolPtr(true), EndDate: &end,
 	}}); err != nil {
 		t.Fatalf("code: %v", err)
 	}
 	if err := c.PatchActivity(ctx, "locker", pushward.PatchRequest{Content: &pushward.ContentPatch{Code: pushward.StringPtr("735190")}}); err != nil {
 		t.Fatalf("code patch: %v", err)
+	}
+	// The README's rotation: a new code with its own end_date and the QR dropped.
+	rotate := pushward.PatchRequest{Content: &pushward.ContentPatch{Code: pushward.StringPtr("735 190"), QR: pushward.StringPtr(""), EndDate: pushward.Int64Ptr(end + 60)}}
+	if err := c.PatchActivity(ctx, "locker", rotate); err != nil {
+		t.Fatalf("code rotation: %v", err)
 	}
 	ring := pushward.QueueRowProgressRing
 	if err := c.UpdateActivity(ctx, "downloads", pushward.UpdateRequest{State: pushward.StateOngoing, Content: pushward.Content{
