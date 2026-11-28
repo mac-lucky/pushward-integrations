@@ -612,6 +612,11 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 				drop = append(drop, "url", "secondary_url", "url_action", "secondary_url_action")
 			}
 		}
+		// The server also clears an inherited set over gauge's cap (a switch
+		// from a timeline with 5) rather than refuse what the caller never sent.
+		if th, _ := merged["thresholds"].([]any); tmpl == pushward.TemplateGauge && len(th) > 4 {
+			drop = append(drop, "thresholds")
+		}
 		for _, k := range drop {
 			if _, sent := patch.Content[k]; !sent {
 				delete(merged, k)
@@ -645,6 +650,11 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 		switch tmpl {
 		case pushward.TemplateChecklist, pushward.TemplateCode, pushward.TemplateQueue:
 			merged["progress"], merged["state"] = content.Progress, content.State
+		}
+		// A code card's start_date is the server's, cleared again on a switch
+		// away, so a caller's never reaches the next template.
+		if tmpl == pushward.TemplateCode {
+			delete(merged, "start_date")
 		}
 		activities[slug] = merged
 
@@ -1448,20 +1458,31 @@ func validateContent(c *apiContent) error {
 // put it on two lines.
 const codeLineBreaks = "\n\r\v\f\u0085\u2028\u2029"
 
+// validateNoRowsOrButtons is the refusal checklist, code and queue share, as
+// on the server: the board and log rows and alarm belong to other templates,
+// and buttons is false on the templates whose card has no room for the two
+// button slots and their legacy url strings.
+func validateNoRowsOrButtons(c *apiContent, buttons bool, why string) error {
+	if len(c.Tiles) > 0 || len(c.Lines) > 0 {
+		return fmt.Errorf("tiles and lines are not valid on the %s template", c.Template)
+	}
+	if !buttons && (c.URL != "" || c.SecondaryURL != "" || c.URLAction != nil || c.SecondaryURLAction != nil) {
+		return fmt.Errorf("url, secondary_url, url_action and secondary_url_action are not valid on the %s template; %s", c.Template, why)
+	}
+	if c.Alarm != nil {
+		return fmt.Errorf("alarm is not valid on the %s template", c.Template)
+	}
+	return nil
+}
+
 // validateCode re-implements the server's code rules: a one-line code of
 // 1-16 runes, a qr payload of at most 84 bytes, and no board tiles, log
 // lines, button slots, alarm or live_progress sent with it (the PATCH handler
 // has already dropped inherited ones). The image, checklist and queue gates
 // in validateContent refuse their fields here.
 func validateCode(c *apiContent) error {
-	if len(c.Tiles) > 0 || len(c.Lines) > 0 {
-		return fmt.Errorf("tiles and lines are not valid on the code template")
-	}
-	if c.URL != "" || c.SecondaryURL != "" || c.URLAction != nil || c.SecondaryURLAction != nil {
-		return fmt.Errorf("url, secondary_url, url_action and secondary_url_action are not valid on the code template; the card has no buttons")
-	}
-	if c.Alarm != nil {
-		return fmt.Errorf("alarm is not valid on the code template")
+	if err := validateNoRowsOrButtons(c, false, "the card has no buttons"); err != nil {
+		return err
 	}
 	if c.LiveProgress != nil {
 		return fmt.Errorf("live_progress is filled by the server on the code template")
@@ -1484,11 +1505,8 @@ func validateCode(c *apiContent) error {
 // alarm or live_progress (the PATCH handler has already dropped inherited
 // ones). The buttons stay: a queue may carry one.
 func validateQueue(c *apiContent) error {
-	if len(c.Tiles) > 0 || len(c.Lines) > 0 {
-		return fmt.Errorf("tiles and lines are not valid on the queue template")
-	}
-	if c.Alarm != nil {
-		return fmt.Errorf("alarm is not valid on the queue template")
+	if err := validateNoRowsOrButtons(c, true, ""); err != nil {
+		return err
 	}
 	if c.LiveProgress != nil {
 		return fmt.Errorf("live_progress is not valid on the queue template")
@@ -1525,14 +1543,8 @@ func validateQueue(c *apiContent) error {
 // handler has already dropped inherited ones). The approval, media, clock and
 // image gates in validateContent already refuse their fields here.
 func validateChecklist(c *apiContent) error {
-	if len(c.Tiles) > 0 || len(c.Lines) > 0 {
-		return fmt.Errorf("tiles and lines are not valid on the checklist template")
-	}
-	if c.URL != "" || c.SecondaryURL != "" || c.URLAction != nil || c.SecondaryURLAction != nil {
-		return fmt.Errorf("url, secondary_url, url_action and secondary_url_action are not valid on the checklist template; every item is a tap target")
-	}
-	if c.Alarm != nil {
-		return fmt.Errorf("alarm is not valid on the checklist template")
+	if err := validateNoRowsOrButtons(c, false, "every item is a tap target"); err != nil {
+		return err
 	}
 	if len(c.Items) < 1 || len(c.Items) > 8 {
 		return fmt.Errorf("items must have between 1 and 8 entries for checklist template, got %d", len(c.Items))

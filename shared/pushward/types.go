@@ -369,7 +369,8 @@ const (
 
 // QueueRowProgress picks how the Lock Screen draws a queue row's progress: a
 // bar under each row (the default when omitted, three rows) or a ring beside
-// it (four rows). Other surfaces always draw the ring.
+// it (four rows). Only the Lock Screen reads it: the Dynamic Island, watch and
+// Mac always draw the ring, and Android shows the row's percent as text.
 type QueueRowProgress string
 
 const (

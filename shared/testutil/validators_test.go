@@ -1601,16 +1601,43 @@ func TestCodeAndQueueSwitchDropInherited(t *testing.T) {
 	}
 }
 
+// TestGaugeSwitchDropsOverCapThresholds: a switch from a timeline with 5
+// thresholds to a gauge (cap 4) clears the inherited set, as on the server;
+// 5 thresholds sent with the switch are still refused.
+func TestGaugeSwitchDropsOverCapThresholds(t *testing.T) {
+	const timeline = `{"state":"ongoing","content":{"template":"timeline","progress":0.5,"value":{"a":1},"thresholds":[{"value":0},{"value":1},{"value":2},{"value":3},{"value":4}]}}`
+	for name, tt := range map[string]struct {
+		body string
+		want int
+	}{
+		"inherited 5 dropped": {`{"content":{"template":"gauge","value":1,"min_value":0,"max_value":2}}`, 200},
+		"sent 5 refused":      {`{"content":{"template":"gauge","value":1,"min_value":0,"max_value":2,"thresholds":[{"value":0},{"value":1},{"value":2},{"value":3},{"value":4}]}}`, 400},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, _, _ := testutil.MockPushWardServer(t)
+			createActivity(t, srv.URL, "temp", "Temperature")
+			if got := patchActivity(t, srv.URL, "temp", timeline); got != 200 {
+				t.Fatalf("seed: got status %d, want 200", got)
+			}
+			if got := patchActivity(t, srv.URL, "temp", tt.body); got != tt.want {
+				t.Errorf("switch: got status %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestCodeAndQueueStoreDerivedSummary: a code or queue card stores the
-// server's progress and state, so a caller's out-of-range values are not
-// inherited by a later switch to another template.
+// server's progress and state (and a code card no caller start_date), so a
+// caller's out-of-range values are not inherited by a later switch to another
+// template.
 func TestCodeAndQueueStoreDerivedSummary(t *testing.T) {
 	long := `"state":"` + strings.Repeat("x", 257) + `"`
 	for name, seed := range map[string]string{
-		"code progress":  `{"state":"ongoing","content":{"template":"code","progress":5,"code":"482913"}}`,
-		"code state":     `{"state":"ongoing","content":{"template":"code","progress":0,` + long + `,"code":"482913"}}`,
-		"queue progress": `{"state":"ongoing","content":{"template":"queue","progress":5,"rows":[{"label":"A"}]}}`,
-		"queue state":    `{"state":"ongoing","content":{"template":"queue","progress":0,` + long + `,"rows":[{"label":"A"}]}}`,
+		"code progress":   `{"state":"ongoing","content":{"template":"code","progress":5,"code":"482913"}}`,
+		"code state":      `{"state":"ongoing","content":{"template":"code","progress":0,` + long + `,"code":"482913"}}`,
+		"code start_date": `{"state":"ongoing","content":{"template":"code","progress":0,"code":"482913","end_date":1800000000,"start_date":1900000000}}`,
+		"queue progress":  `{"state":"ongoing","content":{"template":"queue","progress":5,"rows":[{"label":"A"}]}}`,
+		"queue state":     `{"state":"ongoing","content":{"template":"queue","progress":0,` + long + `,"rows":[{"label":"A"}]}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv, _, _ := testutil.MockPushWardServer(t)
