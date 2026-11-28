@@ -617,6 +617,11 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 				drop = append(drop, "url", "secondary_url", "url_action", "secondary_url_action")
 			}
 		}
+		// A new code, or a switch into code, drops the qr and end_date it
+		// would inherit, as on the server; an unchanged code keeps them.
+		if tmpl == pushward.TemplateCode && merged["code"] != stored["code"] {
+			drop = append(drop, "qr", "end_date")
+		}
 		// The server also clears an inherited set over gauge's cap (a switch
 		// from a timeline with 5) rather than refuse what the caller never sent.
 		if th, _ := merged["thresholds"].([]any); tmpl == pushward.TemplateGauge && len(th) > 4 {

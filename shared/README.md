@@ -257,19 +257,19 @@ client.UpdateActivity(ctx, "locker", pushward.UpdateRequest{
 })
 ```
 
-The server keeps `qr` and `end_date` until you replace them, so a new code sent on its own keeps the old QR and still ends at the old expiry. Send both with every code, `qr` as `StringPtr("")` when the new code has none:
+A new code drops the stored `qr` and `end_date` unless it sends its own, so send them together with the code they belong to. Resending the same code keeps both, and `sensitive` stays as you set it either way:
 
 ```go
 client.PatchActivity(ctx, "locker", pushward.PatchRequest{
     Content: &pushward.ContentPatch{
         Code:    pushward.StringPtr("735 190"),
-        QR:      pushward.StringPtr(""),
+        QR:      pushward.StringPtr("P|00000000000|735190"),
         EndDate: pushward.Int64Ptr(time.Now().Add(24 * time.Hour).Unix()),
     },
 })
 ```
 
-`end_date` can't be removed (that needs a null, which this client can't send), so a code with no deadline that follows one with a deadline goes on a new slug.
+To take the QR off a code that stays the same, send `qr` as `StringPtr("")`. Its `end_date` can't be removed that way: clearing it needs a null, which this client can't send.
 
 **Queue template:** up to 8 rows that each have their own state, for a download queue or a set of parallel CI jobs. A `QueueRow` has a `label` (1-40 runes), a `status` (`QueueRowActive` when omitted, `Pending`, `Done` or `Failed`), an optional `progress` 0..1 drawn on active and failed rows, and a `value` of at most 16 runes for a speed or a size. Rows are replaced as a whole on every write. `RowProgress` is `bar` (the default, three rows fit) or `ring` (four), and `Order: pushward.QueueOrderStatus` sorts failed rows first, then active, pending and done, keeping your order inside each group. The server fills `progress` (the mean over the rows) and `state` ("3 of 7") and ends the activity a few seconds after the last row is done; a failed row never counts as done, and `AutoEnd: pushward.BoolPtr(false)` keeps a finished queue open, as on a checklist. A patch that changes only rows' `progress` or `value` goes out as a low-priority push. `url_action` and `secondary_url_action` draw as one button row under the rows, which drop a row to fit. `alarm`, `live_progress`, the board, log, checklist and image fields are a 422, and so are `rows`, `row_progress` and `order` on any other template.
 

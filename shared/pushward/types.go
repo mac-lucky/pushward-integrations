@@ -613,12 +613,11 @@ type Content struct {
 	// the server for older app builds, so leave them unset. Code, QR and
 	// Sensitive on any other template are a 422.
 	//
-	// QR and EndDate are kept until replaced, on UpdateActivity as on
-	// PatchActivity, so a new code sent alone shows the old QR and ends at the
-	// old expiry. Send both with every code, QR as StringPtr("") when the new
-	// code has none. EndDate cannot be removed (that takes the null this
-	// client cannot send), so a code with no deadline after one with a
-	// deadline goes on a new slug.
+	// A new code drops the stored QR and EndDate unless it sends its own, on
+	// UpdateActivity as on PatchActivity; the same code keeps both, and
+	// Sensitive stays either way. QR as StringPtr("") takes the QR off an
+	// unchanged code; its EndDate cannot be removed (that takes the null this
+	// client cannot send).
 	Code      string  `json:"code,omitempty"`
 	QR        *string `json:"qr,omitempty"`
 	Sensitive *bool   `json:"sensitive,omitempty"`
@@ -841,8 +840,8 @@ type ContentPatch struct {
 
 	// Code template. Same rules as the matching Content fields: leave State,
 	// Progress, StartDate and LiveProgress unset on a code card, the server
-	// fills them. A new code keeps the stored QR and EndDate, so send them
-	// with it (QR as StringPtr("") to drop the QR).
+	// fills them. A new code drops the stored QR and EndDate unless it sends
+	// them; QR as StringPtr("") takes the QR off an unchanged code.
 	Code      *string `json:"code,omitempty"`
 	QR        *string `json:"qr,omitempty"`
 	Sensitive *bool   `json:"sensitive,omitempty"`

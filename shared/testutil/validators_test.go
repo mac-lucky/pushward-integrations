@@ -1626,6 +1626,41 @@ func TestGaugeSwitchDropsOverCapThresholds(t *testing.T) {
 	}
 }
 
+// TestNewCodeDropsInheritedExtras: a changed code, or a switch into code,
+// drops the stored qr and end_date it does not send, as on the server; the
+// same code keeps them. The end_date is read back through a switch to generic
+// with live_progress, which needs one.
+func TestNewCodeDropsInheritedExtras(t *testing.T) {
+	const (
+		code    = `{"state":"ongoing","content":{"template":"code","progress":0,"code":"482913","qr":"x","end_date":1800000000}}`
+		generic = `{"state":"ongoing","content":{"template":"generic","progress":0,"end_date":1800000000}}`
+		probe   = `{"content":{"template":"generic","live_progress":true}}`
+	)
+	for name, tt := range map[string]struct {
+		seed, patch string
+		want        int
+	}{
+		"new code drops end_date":    {code, `{"content":{"code":"735190"}}`, 400},
+		"new code sends end_date":    {code, `{"content":{"code":"735190","end_date":1800000600}}`, 200},
+		"same code keeps end_date":   {code, `{"content":{"code":"482913"}}`, 200},
+		"tick without code keeps it": {code, `{"content":{"subtitle":"Locker"}}`, 200},
+		"switch into code drops it":  {generic, `{"content":{"template":"code","code":"482913"}}`, 400},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, _, _ := testutil.MockPushWardServer(t)
+			createActivity(t, srv.URL, "locker", "Locker")
+			for i, body := range []string{tt.seed, tt.patch} {
+				if got := patchActivity(t, srv.URL, "locker", body); got != 200 {
+					t.Fatalf("step %d: got status %d, want 200", i, got)
+				}
+			}
+			if got := patchActivity(t, srv.URL, "locker", probe); got != tt.want {
+				t.Errorf("probe: got status %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestCodeAndQueueStoreDerivedSummary: a code or queue card stores the
 // server's progress and state (and a code card no caller start_date), so a
 // caller's out-of-range values are not inherited by a later switch to another
@@ -1672,8 +1707,8 @@ func TestCodeAndQueueClient(t *testing.T) {
 	if err := c.PatchActivity(ctx, "locker", pushward.PatchRequest{Content: &pushward.ContentPatch{Code: pushward.StringPtr("735190")}}); err != nil {
 		t.Fatalf("code patch: %v", err)
 	}
-	// The README's rotation: a new code with its own end_date and the QR dropped.
-	rotate := pushward.PatchRequest{Content: &pushward.ContentPatch{Code: pushward.StringPtr("735 190"), QR: pushward.StringPtr(""), EndDate: pushward.Int64Ptr(end + 60)}}
+	// The README's rotation: a new code with its own qr and end_date.
+	rotate := pushward.PatchRequest{Content: &pushward.ContentPatch{Code: pushward.StringPtr("735 190"), QR: pushward.StringPtr("P|00000000000|735190"), EndDate: pushward.Int64Ptr(end + 60)}}
 	if err := c.PatchActivity(ctx, "locker", rotate); err != nil {
 		t.Fatalf("code rotation: %v", err)
 	}

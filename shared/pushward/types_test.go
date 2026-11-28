@@ -410,8 +410,8 @@ func TestCodeAndQueueWireNames(t *testing.T) {
 			Content{Template: TemplateCode, Code: "482 913", QR: StringPtr("P|486|482913"), Sensitive: BoolPtr(false)},
 			[]string{`"template":"code"`, `"code":"482 913"`, `"qr":"P|486|482913"`, `"sensitive":false`},
 		},
-		// A new code replaces the stored qr and end_date only when it sends them.
-		"Content code rotation": {
+		// An explicit empty qr travels, so the QR can come off an unchanged code.
+		"Content code clears qr": {
 			Content{Template: TemplateCode, Code: "735190", QR: StringPtr(""), EndDate: Int64Ptr(1800000000)},
 			[]string{`"code":"735190"`, `"qr":""`, `"end_date":1800000000`},
 		},
