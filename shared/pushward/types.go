@@ -26,6 +26,8 @@ const (
 	TemplateMedia     = "media"
 	TemplateApproval  = "approval"
 	TemplateChecklist = "checklist"
+	TemplateCode      = "code"
+	TemplateQueue     = "queue"
 	// TemplateTimer is the name the docs give the countdown template. The
 	// server accepts it on input only: stored rows and responses still say
 	// TemplateCountdown.
@@ -187,7 +189,8 @@ type HistoryPoint struct {
 	Value     float64 `json:"value"`     // Value
 }
 
-// Threshold defines a horizontal reference line on a timeline sparkline.
+// Threshold defines a horizontal reference line on a timeline sparkline or a
+// mark on a gauge (see Content.Thresholds). Label is at most 12 runes.
 type Threshold struct {
 	Value float64 `json:"value"`
 	Color string  `json:"color,omitempty"`
@@ -352,6 +355,48 @@ type ChecklistItem struct {
 	Checked *bool  `json:"checked,omitempty"`
 }
 
+// QueueRowStatus is one queue row's state. Mirrors the server's enum; an
+// omitted status is QueueRowActive. A failed row turns the done/all counter
+// red and never counts as done.
+type QueueRowStatus string
+
+const (
+	QueueRowActive  QueueRowStatus = "active"
+	QueueRowPending QueueRowStatus = "pending"
+	QueueRowDone    QueueRowStatus = "done"
+	QueueRowFailed  QueueRowStatus = "failed"
+)
+
+// QueueRowProgress picks how the Lock Screen draws a queue row's progress: a
+// bar under each row (the default when omitted, three rows) or a ring beside
+// it (four rows). Other surfaces always draw the ring.
+type QueueRowProgress string
+
+const (
+	QueueRowProgressBar  QueueRowProgress = "bar"
+	QueueRowProgressRing QueueRowProgress = "ring"
+)
+
+// QueueOrder picks the row order the devices draw: the sender's (the default
+// when omitted) or by status (failed, active, pending, done; the sender's order
+// inside each group). The server stores the rows as sent either way.
+type QueueOrder string
+
+const (
+	QueueOrderSender QueueOrder = "sender"
+	QueueOrderStatus QueueOrder = "status"
+)
+
+// QueueRow is one row of the queue template (1-8 per activity). Label is 1-40
+// runes, Value (a speed, a size, a duration) at most 16. Progress is 0..1 and
+// drawn on active and failed rows.
+type QueueRow struct {
+	Label    string         `json:"label"`
+	Status   QueueRowStatus `json:"status,omitempty"`
+	Progress *float64       `json:"progress,omitempty"`
+	Value    string         `json:"value,omitempty"`
+}
+
 // Content is the superset of all content fields used across integrations.
 // Unused fields use omitempty and won't appear in JSON.
 type Content struct {
@@ -457,7 +502,11 @@ type Content struct {
 	MaxValue *float64 `json:"max_value,omitempty"`
 	Unit     string   `json:"unit,omitempty"`
 
-	// Timeline template
+	// Timeline template. Thresholds are the sparkline's reference lines (at
+	// most 5); gauge takes them too, at most 4: exactly one inside
+	// MinValue..MaxValue is drawn as a target next to the value (do not repeat
+	// it in State), two or more as zone marks only, and one outside the range
+	// is accepted and not drawn.
 	Scale      string                    `json:"scale,omitempty"`
 	Decimals   *int                      `json:"decimals,omitempty"`
 	Smoothing  *bool                     `json:"smoothing,omitempty"`
@@ -537,7 +586,8 @@ type Content struct {
 	// target, so sending URL, SecondaryURL, URLAction, SecondaryURLAction or
 	// Alarm with this template is a 422, as are the approval, media, clock,
 	// board, log and image fields; a switch to it clears the ones the activity
-	// inherited. Items and AutoEnd on any other template are a 422 too.
+	// inherited. Items on any other template are a 422 too, and so is AutoEnd
+	// on any but checklist and queue.
 	//
 	// AutoEnd nil is left out of the merge-patch, so it keeps the stored value
 	// (true on an activity that never set it); send true to restore the default.
@@ -548,6 +598,34 @@ type Content struct {
 	Items   []ChecklistItem `json:"items,omitempty"`
 	TickURL string          `json:"tick_url,omitempty"`
 	AutoEnd *bool           `json:"auto_end,omitempty"`
+
+	// Code template: a one-line Code (required, 1-16 runes, no line break)
+	// drawn as sent, an optional QR payload (at most 84 bytes of UTF-8) the
+	// Lock Screen draws as a QR code, and an optional EndDate the card counts
+	// down to; the server ends the activity when it passes. Sensitive true
+	// keeps the code off the locked Lock Screen, the watch and the Android
+	// chip, and out of State. The card has no buttons: URL, SecondaryURL,
+	// URLAction, SecondaryURLAction, Alarm, LiveProgress and the image fields
+	// are a 422 here. Progress, State, StartDate and LiveProgress are filled by
+	// the server for older app builds, so leave them unset. Code, QR and
+	// Sensitive on any other template are a 422.
+	Code      string `json:"code,omitempty"`
+	QR        string `json:"qr,omitempty"`
+	Sensitive *bool  `json:"sensitive,omitempty"`
+
+	// Queue template: 1-8 Rows, replaced as a whole on each update, each with
+	// its own status, progress and value. RowProgress and Order are the
+	// presentation (bar and sender when omitted). The server fills Progress
+	// (the mean: done 1, pending 0, otherwise the row's progress or 0) and
+	// State ("3 of 7", the done count). Once every row is done it ends the
+	// activity a few seconds later unless AutoEnd (above) is false. An update
+	// that changes only rows' Progress or Value is a low-priority push. One
+	// button (URLAction) fits under the rows; Alarm, LiveProgress, the board,
+	// log, checklist and image fields are a 422 here. Rows, RowProgress and
+	// Order on any other template are a 422.
+	Rows        []QueueRow       `json:"rows,omitempty"`
+	RowProgress QueueRowProgress `json:"row_progress,omitempty"`
+	Order       QueueOrder       `json:"order,omitempty"`
 }
 
 // OrgTargetRequest narrows who an organization key's activity or notification
@@ -690,7 +768,7 @@ type ContentPatch struct {
 	MaxValue *float64 `json:"max_value,omitempty"`
 	Unit     *string  `json:"unit,omitempty"`
 
-	// Timeline template
+	// Timeline template. Thresholds also go on gauge, as on Content.
 	Scale      *string                   `json:"scale,omitempty"`
 	Decimals   *int                      `json:"decimals,omitempty"`
 	Smoothing  *bool                     `json:"smoothing,omitempty"`
@@ -749,6 +827,19 @@ type ContentPatch struct {
 	// value; the null that resets it to true is unreachable here.
 	Items   []ChecklistItem `json:"items,omitempty"`
 	AutoEnd *bool           `json:"auto_end,omitempty"`
+
+	// Code template. Same rules as the matching Content fields: leave State,
+	// Progress, StartDate and LiveProgress unset on a code card, the server
+	// fills them.
+	Code      *string `json:"code,omitempty"`
+	QR        *string `json:"qr,omitempty"`
+	Sensitive *bool   `json:"sensitive,omitempty"`
+
+	// Queue template. Rows replaces the whole list; omitting it preserves the
+	// stored rows. AutoEnd above applies to a queue too.
+	Rows        []QueueRow        `json:"rows,omitempty"`
+	RowProgress *QueueRowProgress `json:"row_progress,omitempty"`
+	Order       *QueueOrder       `json:"order,omitempty"`
 }
 
 // PatchRequest is the typed body for PATCH /activities/{slug}. State is a
@@ -899,6 +990,16 @@ type WidgetFlow struct {
 	Exchange *FlowNode  `json:"exchange,omitempty"`
 }
 
+// WidgetCheck is one mark of a status widget's Checks. Label (required, not
+// blank, at most 32 runes) is not drawn on the mark: VoiceOver and TalkBack
+// read it and the app's detail screen lists it. Severity is required, one of
+// SeverityInfo, SeverityWarning, SeverityCritical or SeveritySuccess, case
+// as written.
+type WidgetCheck struct {
+	Label    string `json:"label"`
+	Severity string `json:"severity"`
+}
+
 // WidgetContent mirrors the server's widget content model. All fields are
 // optional and respect RFC 7396 merge-patch semantics when sent via
 // Client.UpdateWidget: pointer fields omitted with nil + omitempty are
@@ -963,6 +1064,17 @@ type WidgetContent struct {
 	// widget's last update. MinValue / MaxValue pin the color bands. Required
 	// when template == heatmap, ignored otherwise.
 	Cells []*float64 `json:"cells,omitempty"`
+	// Segments cuts the progress bar, or the gauge ring in place of its four
+	// quarters, into this many equal parts: 2-10, progress and gauge only (a
+	// 422 on any other template). Nil keeps the default look. A PATCH that
+	// moves a widget holding segments to another template must null it, which
+	// this client cannot send; CreateWidget replaces the whole content.
+	Segments *int `json:"segments,omitempty"`
+	// Checks powers the status template's row of marks: 1-20, drawn in the
+	// order sent, one mark per check for its severity. Status only, a 422 on
+	// any other template, with the same PATCH caveat as Segments. Set
+	// StaleAfter with it, so a source that stops reporting shows as stale.
+	Checks []WidgetCheck `json:"checks,omitempty"`
 	// SubtitleTimer renders the subtitle slot as a live timer on any template;
 	// the static Subtitle is what older clients fall back to.
 	SubtitleTimer *TimerValue `json:"subtitle_timer,omitempty"`

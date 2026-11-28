@@ -390,6 +390,63 @@ func TestChecklistWireNames(t *testing.T) {
 	}
 }
 
+// TestCodeAndQueueWireNames pins the server's snake_case keys for the code
+// and queue templates on both write shapes, keeps every one of them off the
+// wire when unset, and lets an explicit sensitive false and a zero row
+// progress travel.
+func TestCodeAndQueueWireNames(t *testing.T) {
+	rows := []QueueRow{
+		{Label: "ubuntu.iso", Status: QueueRowActive, Progress: Float64Ptr(0), Value: "12 MB/s"},
+		{Label: "notes.txt", Status: QueueRowDone},
+		{Label: "backup.tar"},
+	}
+	wantRows := `"rows":[{"label":"ubuntu.iso","status":"active","progress":0,"value":"12 MB/s"},{"label":"notes.txt","status":"done"},{"label":"backup.tar"}]`
+	ring, byStatus := QueueRowProgressRing, QueueOrderStatus
+	for name, tc := range map[string]struct {
+		v    any
+		want []string
+	}{
+		"Content code": {
+			Content{Template: TemplateCode, Code: "482 913", QR: "P|486|482913", Sensitive: BoolPtr(false)},
+			[]string{`"template":"code"`, `"code":"482 913"`, `"qr":"P|486|482913"`, `"sensitive":false`},
+		},
+		"ContentPatch code": {
+			ContentPatch{Code: StringPtr("735190"), QR: StringPtr(""), Sensitive: BoolPtr(true)},
+			[]string{`"code":"735190"`, `"qr":""`, `"sensitive":true`},
+		},
+		"Content queue": {
+			Content{Template: TemplateQueue, Rows: rows, RowProgress: QueueRowProgressRing, Order: QueueOrderStatus, AutoEnd: BoolPtr(false)},
+			[]string{`"template":"queue"`, wantRows, `"row_progress":"ring"`, `"order":"status"`, `"auto_end":false`},
+		},
+		"ContentPatch queue": {
+			ContentPatch{Rows: rows, RowProgress: &ring, Order: &byStatus},
+			[]string{wantRows, `"row_progress":"ring"`, `"order":"status"`},
+		},
+	} {
+		got := string(mustJSON(t, tc.v))
+		for _, w := range tc.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s = %s, want it to contain %s", name, got, w)
+			}
+		}
+	}
+	for _, k := range []string{"code", "qr", "sensitive", "rows", "row_progress", "order"} {
+		if jsonKeys(t, Content{})[k] || jsonKeys(t, ContentPatch{})[k] {
+			t.Errorf("an unset %s must stay off the wire", k)
+		}
+	}
+
+	var back Content
+	raw := `{"template":"queue","rows":[{"label":"a","status":"failed","progress":0.4,"value":"3/7"}],"row_progress":"bar","order":"sender"}`
+	if err := json.Unmarshal([]byte(raw), &back); err != nil {
+		t.Fatal(err)
+	}
+	want := []QueueRow{{Label: "a", Status: QueueRowFailed, Progress: Float64Ptr(0.4), Value: "3/7"}}
+	if !reflect.DeepEqual(back.Rows, want) || back.RowProgress != QueueRowProgressBar || back.Order != QueueOrderSender {
+		t.Errorf("decoded queue = %+v / %q / %q", back.Rows, back.RowProgress, back.Order)
+	}
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)

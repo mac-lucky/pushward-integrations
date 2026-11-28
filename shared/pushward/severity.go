@@ -4,6 +4,9 @@ const (
 	SeverityCritical = "critical"
 	SeverityWarning  = "warning"
 	SeverityInfo     = "info"
+	// SeveritySuccess is a widget severity (WidgetContent.Severity and
+	// WidgetCheck); the alert template takes the other three.
+	SeveritySuccess = "success"
 )
 
 // SeverityColor returns the accent color for a Grafana alert severity level.

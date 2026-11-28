@@ -30,7 +30,7 @@ type APICall struct {
 var (
 	slugPattern    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
 	hexColor       = regexp.MustCompile(`^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$`)
-	validTemplates = map[string]bool{"generic": true, "alert": true, "steps": true, "countdown": true, "timer": true, "gauge": true, "timeline": true, "board": true, "log": true, "media": true, "approval": true, "checklist": true}
+	validTemplates = map[string]bool{"generic": true, "alert": true, "steps": true, "countdown": true, "timer": true, "gauge": true, "timeline": true, "board": true, "log": true, "media": true, "approval": true, "checklist": true, "code": true, "queue": true}
 	// validDirections includes "" because an omitted direction counts down.
 	validDirections = map[string]bool{"": true, string(pushward.CountdownDown): true, string(pushward.CountdownUp): true}
 	// durationString is the server's string form of duration and goal.
@@ -74,6 +74,17 @@ var (
 		string(pushward.ApprovalStyleDestructive): true,
 	}
 	checklistItemID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,16}$`)
+	// validQueueStatuses, validRowProgress and validQueueOrders include "" because
+	// each is optional: an omitted status is active, the others bar and sender.
+	validQueueStatuses = map[string]bool{
+		"":                               true,
+		string(pushward.QueueRowActive):  true,
+		string(pushward.QueueRowPending): true,
+		string(pushward.QueueRowDone):    true,
+		string(pushward.QueueRowFailed):  true,
+	}
+	validRowProgress = map[string]bool{"": true, string(pushward.QueueRowProgressBar): true, string(pushward.QueueRowProgressRing): true}
+	validQueueOrders = map[string]bool{"": true, string(pushward.QueueOrderSender): true, string(pushward.QueueOrderStatus): true}
 )
 
 // Media template bounds, mirroring the server's validation. The clock-skew
@@ -180,6 +191,22 @@ type apiContent struct {
 	// tick_url is left out on purpose: the server strips it from writes.
 	Items   []testChecklistItem `json:"items,omitempty"`
 	AutoEnd *bool               `json:"auto_end,omitempty"`
+	// Code and queue fields. Sensitive is a bool so a non-bool value fails the
+	// decode, as on the server.
+	Code        string         `json:"code,omitempty"`
+	QR          string         `json:"qr,omitempty"`
+	Sensitive   bool           `json:"sensitive,omitempty"`
+	Rows        []testQueueRow `json:"rows,omitempty"`
+	RowProgress string         `json:"row_progress,omitempty"`
+	Order       string         `json:"order,omitempty"`
+}
+
+// testQueueRow mirrors pushward.QueueRow.
+type testQueueRow struct {
+	Label    string   `json:"label"`
+	Status   string   `json:"status,omitempty"`
+	Progress *float64 `json:"progress,omitempty"`
+	Value    string   `json:"value,omitempty"`
 }
 
 // testChecklistItem mirrors pushward.ChecklistItem. Checked is typed so a
@@ -552,18 +579,37 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 			return
 		}
 		merged := mergePatch(cloneJSON(stored), patch.Content)
-		// Like the server on a switch into or out of a checklist, drop the
-		// inherited fields the new template refuses; validateContent rejects
-		// only the ones this patch sent. Other switches keep what they
-		// inherit here, though the server clears those too.
-		drop := []string{"items", "auto_end"}
-		if merged["template"] == pushward.TemplateChecklist {
-			drop = []string{
-				"tiles", "lines", "url", "secondary_url", "url_action", "secondary_url_action", "alarm",
+		// Like the server on a switch into or out of a checklist, code or
+		// queue, drop the inherited fields the new template refuses;
+		// validateContent rejects only the ones this patch sent. Other
+		// switches keep what they inherit here, though the server clears
+		// those too.
+		tmpl, _ := merged["template"].(string)
+		var drop []string
+		if tmpl != pushward.TemplateChecklist {
+			drop = append(drop, "items")
+		}
+		if tmpl != pushward.TemplateChecklist && tmpl != pushward.TemplateQueue {
+			drop = append(drop, "auto_end")
+		}
+		if tmpl != pushward.TemplateCode {
+			drop = append(drop, "code", "qr", "sensitive")
+		}
+		if tmpl != pushward.TemplateQueue {
+			drop = append(drop, "rows", "row_progress", "order")
+		}
+		switch tmpl {
+		case pushward.TemplateChecklist, pushward.TemplateCode, pushward.TemplateQueue:
+			drop = append(drop,
+				"tiles", "lines", "alarm",
 				"image_url", "image_shape", "image_thumbhash", "live_progress",
 				"media_title", "playback_state", "position_seconds", "duration_seconds", "position_at", "volume", "favorite", "controls",
 				"options", "source", "details", "on_expire", "answer", "step", "step_count",
 				"direction", "show_ruler", "goal", "paused_at", "paused_seconds",
+			)
+			// A queue keeps its buttons; the other two have none.
+			if tmpl != pushward.TemplateQueue {
+				drop = append(drop, "url", "secondary_url", "url_action", "secondary_url_action")
 			}
 		}
 		for _, k := range drop {
@@ -596,7 +642,8 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 				merged[k] = v
 			}
 		}
-		if merged["template"] == pushward.TemplateChecklist {
+		switch tmpl {
+		case pushward.TemplateChecklist, pushward.TemplateCode, pushward.TemplateQueue:
 			merged["progress"], merged["state"] = content.Progress, content.State
 		}
 		activities[slug] = merged
@@ -1215,11 +1262,13 @@ func validateContent(c *apiContent) error {
 	// Under merge-patch, template may be absent on ticks; only per-template
 	// required-field validation is gated on it.
 	if c.Template != "" && !validTemplates[c.Template] {
-		return fmt.Errorf("template must be one of: generic, alert, steps, countdown, timer, gauge, timeline, board, log, media, approval, checklist")
+		return fmt.Errorf("template must be one of: generic, alert, steps, countdown, timer, gauge, timeline, board, log, media, approval, checklist, code, queue")
 	}
 	// The server overwrites progress and state on a checklist with the
-	// checked count before their caps, whatever the caller sent.
-	if c.Template == pushward.TemplateChecklist {
+	// checked count before their caps, whatever the caller sent, and does the
+	// same on a queue (the mean over the rows) and a code card.
+	switch c.Template {
+	case pushward.TemplateChecklist:
 		c.Progress, c.State = 0, ""
 		if n := len(c.Items); n > 0 {
 			done := 0
@@ -1230,6 +1279,28 @@ func validateContent(c *apiContent) error {
 			}
 			c.Progress, c.State = float64(done)/float64(n), fmt.Sprintf("%d of %d", done, n)
 		}
+	case pushward.TemplateQueue:
+		c.Progress, c.State = 0, ""
+		if n := len(c.Rows); n > 0 {
+			sum, done := 0.0, 0
+			for _, r := range c.Rows {
+				switch r.Status {
+				case string(pushward.QueueRowDone):
+					sum++
+					done++
+				case string(pushward.QueueRowPending):
+				default:
+					if r.Progress != nil && *r.Progress >= 0 && *r.Progress <= 1 {
+						sum += *r.Progress
+					}
+				}
+			}
+			c.Progress, c.State = sum/float64(n), fmt.Sprintf("%d of %d", done, n)
+		}
+	case pushward.TemplateCode:
+		// start_date is the server's too. A sensitive card's state is the
+		// subtitle or the activity name there; the mock keeps the code.
+		c.Progress, c.State, c.StartDate = 0, c.Code, nil
 	}
 	if c.Progress < 0 || c.Progress > 1 {
 		return fmt.Errorf("progress must be 0.0-1.0")
@@ -1273,7 +1344,7 @@ func validateContent(c *apiContent) error {
 		return err
 	}
 	// url / secondary_url (and the structured tap-action slots) are accepted on
-	// every template but approval and checklist, whose validators refuse them -
+	// every template but approval, checklist and code, whose validators refuse them -
 	// the server no longer gates tap routing to steps/alert.
 	if err := validateColor(c.AccentColor, "accent_color"); err != nil {
 		return err
@@ -1305,8 +1376,19 @@ func validateContent(c *apiContent) error {
 	if err := validateClockFields(c); err != nil {
 		return err
 	}
-	if (len(c.Items) > 0 || c.AutoEnd != nil) && c.Template != "" && c.Template != pushward.TemplateChecklist {
-		return fmt.Errorf("items and auto_end are only valid on the checklist template, got %q", c.Template)
+	if c.Template != "" {
+		if len(c.Items) > 0 && c.Template != pushward.TemplateChecklist {
+			return fmt.Errorf("items are only valid on the checklist template, got %q", c.Template)
+		}
+		if c.AutoEnd != nil && c.Template != pushward.TemplateChecklist && c.Template != pushward.TemplateQueue {
+			return fmt.Errorf("auto_end is only valid on the checklist and queue templates, got %q", c.Template)
+		}
+		if (c.Code != "" || c.QR != "" || c.Sensitive) && c.Template != pushward.TemplateCode {
+			return fmt.Errorf("code, qr and sensitive are only supported by the %q template", pushward.TemplateCode)
+		}
+		if (len(c.Rows) > 0 || c.RowProgress != "" || c.Order != "") && c.Template != pushward.TemplateQueue {
+			return fmt.Errorf("rows, row_progress and order are only supported by the %q template", pushward.TemplateQueue)
+		}
 	}
 	if err := validateWindow(c); err != nil {
 		return err
@@ -1349,8 +1431,91 @@ func validateContent(c *apiContent) error {
 		if err := validateChecklist(c); err != nil {
 			return err
 		}
+	case pushward.TemplateCode:
+		if err := validateCode(c); err != nil {
+			return err
+		}
+	case pushward.TemplateQueue:
+		if err := validateQueue(c); err != nil {
+			return err
+		}
 	}
 
+	return nil
+}
+
+// codeLineBreaks are the characters the server refuses in a code: each would
+// put it on two lines.
+const codeLineBreaks = "\n\r\v\f\u0085\u2028\u2029"
+
+// validateCode re-implements the server's code rules: a one-line code of
+// 1-16 runes, a qr payload of at most 84 bytes, and no board tiles, log
+// lines, button slots, alarm or live_progress sent with it (the PATCH handler
+// has already dropped inherited ones). The image, checklist and queue gates
+// in validateContent refuse their fields here.
+func validateCode(c *apiContent) error {
+	if len(c.Tiles) > 0 || len(c.Lines) > 0 {
+		return fmt.Errorf("tiles and lines are not valid on the code template")
+	}
+	if c.URL != "" || c.SecondaryURL != "" || c.URLAction != nil || c.SecondaryURLAction != nil {
+		return fmt.Errorf("url, secondary_url, url_action and secondary_url_action are not valid on the code template; the card has no buttons")
+	}
+	if c.Alarm != nil {
+		return fmt.Errorf("alarm is not valid on the code template")
+	}
+	if c.LiveProgress != nil {
+		return fmt.Errorf("live_progress is filled by the server on the code template")
+	}
+	if n := utf8.RuneCountInString(c.Code); n < 1 || n > 16 {
+		return fmt.Errorf("code is required and must be between 1 and 16 characters, got %d", n)
+	}
+	if strings.ContainsAny(c.Code, codeLineBreaks) {
+		return fmt.Errorf("code must be one line")
+	}
+	if len(c.QR) > 84 {
+		return fmt.Errorf("qr must be at most 84 bytes, got %d", len(c.QR))
+	}
+	return nil
+}
+
+// validateQueue re-implements the server's queue rules: 1-8 rows with a
+// label of 1-40 runes, a known status, progress 0..1 and a value of at most
+// 16 runes, a known row_progress and order, and no board tiles, log lines,
+// alarm or live_progress (the PATCH handler has already dropped inherited
+// ones). The buttons stay: a queue may carry one.
+func validateQueue(c *apiContent) error {
+	if len(c.Tiles) > 0 || len(c.Lines) > 0 {
+		return fmt.Errorf("tiles and lines are not valid on the queue template")
+	}
+	if c.Alarm != nil {
+		return fmt.Errorf("alarm is not valid on the queue template")
+	}
+	if c.LiveProgress != nil {
+		return fmt.Errorf("live_progress is not valid on the queue template")
+	}
+	if len(c.Rows) < 1 || len(c.Rows) > 8 {
+		return fmt.Errorf("rows must have between 1 and 8 entries for queue template, got %d", len(c.Rows))
+	}
+	for i, r := range c.Rows {
+		if n := utf8.RuneCountInString(r.Label); n < 1 || n > 40 {
+			return fmt.Errorf("rows[%d].label is required and at most 40 runes", i)
+		}
+		if !validQueueStatuses[r.Status] {
+			return fmt.Errorf("rows[%d].status must be one of active, pending, done, failed", i)
+		}
+		if r.Progress != nil && (*r.Progress < 0 || *r.Progress > 1) {
+			return fmt.Errorf("rows[%d].progress must be 0.0-1.0", i)
+		}
+		if utf8.RuneCountInString(r.Value) > 16 {
+			return fmt.Errorf("rows[%d].value must be at most 16 runes", i)
+		}
+	}
+	if !validRowProgress[c.RowProgress] {
+		return fmt.Errorf("row_progress must be one of bar, ring")
+	}
+	if !validQueueOrders[c.Order] {
+		return fmt.Errorf("order must be one of sender, status")
+	}
 	return nil
 }
 
@@ -1682,6 +1847,23 @@ func validateGauge(c *apiContent) error {
 	if utf8.RuneCountInString(c.Unit) > 32 {
 		return fmt.Errorf("unit must be at most 32 runes")
 	}
+	return validateThresholds(c, 4)
+}
+
+// validateThresholds bounds thresholds on a template that draws them; limit
+// is that template's cap (timeline 5, gauge 4).
+func validateThresholds(c *apiContent, limit int) error {
+	if len(c.Thresholds) > limit {
+		return fmt.Errorf("thresholds must have at most %d entries, got %d", limit, len(c.Thresholds))
+	}
+	for i, th := range c.Thresholds {
+		if err := validateColor(th.Color, fmt.Sprintf("thresholds[%d].color", i)); err != nil {
+			return err
+		}
+		if utf8.RuneCountInString(th.Label) > 12 {
+			return fmt.Errorf("thresholds[%d].label must be at most 12 runes", i)
+		}
+	}
 	return nil
 }
 
@@ -1706,16 +1888,8 @@ func validateTimeline(c *apiContent) error {
 	if utf8.RuneCountInString(c.Unit) > 32 {
 		return fmt.Errorf("unit must be at most 32 runes")
 	}
-	if len(c.Thresholds) > 5 {
-		return fmt.Errorf("thresholds must have at most 5 entries, got %d", len(c.Thresholds))
-	}
-	for i, th := range c.Thresholds {
-		if err := validateColor(th.Color, fmt.Sprintf("thresholds[%d].color", i)); err != nil {
-			return err
-		}
-		if utf8.RuneCountInString(th.Label) > 12 {
-			return fmt.Errorf("thresholds[%d].label must be at most 12 runes", i)
-		}
+	if err := validateThresholds(c, 5); err != nil {
+		return err
 	}
 	if len(values) > 4 {
 		return fmt.Errorf("value must have at most 4 series, got %d", len(values))

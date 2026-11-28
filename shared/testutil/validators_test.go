@@ -1414,3 +1414,254 @@ func TestChecklistClient(t *testing.T) {
 		t.Errorf("duplicate id: err = %v, want a 400 *HTTPError", err)
 	}
 }
+
+func TestValidateCode(t *testing.T) {
+	code := func(fields string) string {
+		return `{"state":"ongoing","content":{"template":"code","progress":0,` + fields + `}}`
+	}
+	withCode := func(s string) string { return code(`"code":"` + s + `"`) }
+	withQR := func(s string) string { return code(`"code":"482913","qr":"` + s + `"`) }
+	tests := []struct {
+		name       string
+		body       string
+		wantStatus int
+	}{
+		{"happy path", code(`"code":"482 913","qr":"P|48600100200|482913","subtitle":"Locker WAW123M","icon":"shippingbox.fill","end_date":1800000000,"tap_action":{"url":"https://example.com"}`), 200},
+		{"sensitive", code(`"code":"482913","sensitive":true`), 200},
+		{"sensitive false", code(`"code":"482913","sensitive":false`), 200},
+		{"code of 16 runes", withCode(strings.Repeat("\u00e9", 16)), 200},
+		{"code of 17 runes", withCode(strings.Repeat("\u00e9", 17)), 400},
+		{"code missing", code(`"subtitle":"Locker"`), 400},
+		{"code empty", withCode(""), 400},
+		{"code with a newline", withCode(`48\n29`), 400},
+		{"code with a line separator", withCode("48\u202829"), 400},
+		{"qr of 84 bytes", withQR(strings.Repeat("a", 84)), 200},
+		{"qr of 85 bytes", withQR(strings.Repeat("a", 85)), 400},
+		{"qr counts bytes, not runes", withQR(strings.Repeat("\u00e9", 43)), 400},
+		{"state is the server's", code(`"code":"482913","state":"` + strings.Repeat("x", 257) + `"`), 200},
+		{"start_date is the server's", code(`"code":"482913","end_date":1800000000,"start_date":1900000000`), 200},
+		{"sensitive not a bool", code(`"code":"482913","sensitive":"yes"`), 400},
+		{"url", code(`"code":"482913","url":"https://example.com"`), 400},
+		{"secondary_url", code(`"code":"482913","secondary_url":"https://example.com"`), 400},
+		{"url_action", code(`"code":"482913","url_action":{"url":"https://example.com"}`), 400},
+		{"secondary_url_action", code(`"code":"482913","secondary_url_action":{"url":"https://example.com"}`), 400},
+		{"live_progress", code(`"code":"482913","end_date":1800000000,"live_progress":true`), 400},
+		{"alarm", code(`"code":"482913","end_date":1800000000,"alarm":true`), 400},
+		{"image field", code(`"code":"482913","image_url":"https://example.com/a.png"`), 400},
+		{"board tiles", code(`"code":"482913","tiles":[{"label":"A","value":"1"}]`), 400},
+		{"queue rows", code(`"code":"482913","rows":[{"label":"A"}]`), 400},
+		{"code on another template", `{"state":"ongoing","content":{"template":"generic","progress":0.5,"code":"482913"}}`, 400},
+		{"qr on another template", `{"state":"ongoing","content":{"template":"generic","progress":0.5,"qr":"x"}}`, 400},
+		{"sensitive on another template", `{"state":"ongoing","content":{"template":"generic","progress":0.5,"sensitive":true}}`, 400},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, _, _ := testutil.MockPushWardServer(t)
+			createActivity(t, srv.URL, "locker", "Locker")
+			if got := patchActivity(t, srv.URL, "locker", tt.body); got != tt.wantStatus {
+				t.Errorf("got status %d, want %d", got, tt.wantStatus)
+			}
+		})
+	}
+}
+
+func TestValidateQueue(t *testing.T) {
+	rows := func(n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = `{"label":"Job ` + strconv.Itoa(i) + `"}`
+		}
+		return `[` + strings.Join(parts, ",") + `]`
+	}
+	queue := func(fields string) string {
+		return `{"state":"ongoing","content":{"template":"queue","progress":0,` + fields + `}}`
+	}
+	row := func(r string) string { return queue(`"rows":[` + r + `]`) }
+	tests := []struct {
+		name       string
+		body       string
+		wantStatus int
+	}{
+		{"happy path", queue(`"icon":"square.stack.3d.up.fill","rows":[{"label":"ubuntu.iso","status":"active","progress":0.4,"value":"12 MB/s"},{"label":"notes.txt","status":"done"},{"label":"backup.tar","status":"pending"},{"label":"photos.zip","status":"failed","progress":0.7}],"row_progress":"ring","order":"status","auto_end":false,"url_action":{"url":"https://example.com"}`), 200},
+		{"defaults", queue(`"rows":` + rows(1)), 200},
+		{"bar and sender", queue(`"rows":` + rows(1) + `,"row_progress":"bar","order":"sender"`), 200},
+		{"eight rows", queue(`"rows":` + rows(8)), 200},
+		{"nine rows", queue(`"rows":` + rows(9)), 400},
+		{"no rows", queue(`"rows":[]`), 400},
+		{"rows missing", queue(`"icon":"tray"`), 400},
+		{"label empty", row(`{"label":""}`), 400},
+		{"label of 40 runes", row(`{"label":"` + strings.Repeat("\u00e9", 40) + `"}`), 200},
+		{"label of 41 runes", row(`{"label":"` + strings.Repeat("\u00e9", 41) + `"}`), 400},
+		{"unknown status", row(`{"label":"A","status":"running"}`), 400},
+		{"progress 0 and 1", queue(`"rows":[{"label":"A","progress":0},{"label":"B","progress":1}]`), 200},
+		{"progress over 1", row(`{"label":"A","progress":1.5}`), 400},
+		{"progress below 0", row(`{"label":"A","progress":-0.1}`), 400},
+		{"value of 16 runes", row(`{"label":"A","value":"` + strings.Repeat("\u00e9", 16) + `"}`), 200},
+		{"value of 17 runes", row(`{"label":"A","value":"` + strings.Repeat("\u00e9", 17) + `"}`), 400},
+		{"unknown row_progress", queue(`"rows":` + rows(1) + `,"row_progress":"pie"`), 400},
+		{"unknown order", queue(`"rows":` + rows(1) + `,"order":"alpha"`), 400},
+		{"progress is the server's", `{"state":"ongoing","content":{"template":"queue","progress":5,"rows":` + rows(1) + `}}`, 200},
+		{"board tiles", queue(`"rows":` + rows(1) + `,"tiles":[{"label":"A","value":"1"}]`), 400},
+		{"log lines", queue(`"rows":` + rows(1) + `,"lines":[{"text":"x"}]`), 400},
+		{"alarm", queue(`"rows":` + rows(1) + `,"end_date":1800000000,"alarm":true`), 400},
+		{"live_progress", queue(`"rows":` + rows(1) + `,"end_date":1800000000,"live_progress":true`), 400},
+		{"checklist items", queue(`"rows":` + rows(1) + `,"items":[{"id":"a","label":"A"}]`), 400},
+		{"image field", queue(`"rows":` + rows(1) + `,"image_url":"https://example.com/a.png"`), 400},
+		{"rows on another template", `{"state":"ongoing","content":{"template":"generic","progress":0.5,"rows":` + rows(1) + `}}`, 400},
+		{"row_progress on another template", `{"state":"ongoing","content":{"template":"generic","progress":0.5,"row_progress":"ring"}}`, 400},
+		{"order on another template", `{"state":"ongoing","content":{"template":"generic","progress":0.5,"order":"status"}}`, 400},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, _, _ := testutil.MockPushWardServer(t)
+			createActivity(t, srv.URL, "downloads", "Downloads")
+			if got := patchActivity(t, srv.URL, "downloads", tt.body); got != tt.wantStatus {
+				t.Errorf("got status %d, want %d", got, tt.wantStatus)
+			}
+		})
+	}
+}
+
+// TestValidateGaugeThresholds: gauge takes at most 4 thresholds, timeline
+// keeps its 5, and a gauge threshold has the timeline's label and color rules.
+func TestValidateGaugeThresholds(t *testing.T) {
+	marks := func(n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = `{"value":` + strconv.Itoa(i*10) + `}`
+		}
+		return `[` + strings.Join(parts, ",") + `]`
+	}
+	gauge := func(thresholds string) string {
+		return `{"state":"ongoing","content":{"template":"gauge","progress":0.5,"value":19.5,"min_value":0,"max_value":40,"thresholds":` + thresholds + `}}`
+	}
+	tests := []struct {
+		name       string
+		body       string
+		wantStatus int
+	}{
+		{"gauge target", gauge(`[{"value":21,"label":"Target"}]`), 200},
+		{"gauge 4", gauge(marks(4)), 200},
+		{"gauge 5", gauge(marks(5)), 400},
+		{"gauge out of range is accepted", gauge(`[{"value":99}]`), 200},
+		{"gauge label of 13 runes", gauge(`[{"value":21,"label":"` + strings.Repeat("x", 13) + `"}]`), 400},
+		{"gauge bad color", gauge(`[{"value":21,"color":"neon"}]`), 400},
+		{"timeline 5", `{"state":"ongoing","content":{"template":"timeline","progress":0.5,"value":{"a":1},"thresholds":` + marks(5) + `}}`, 200},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, _, _ := testutil.MockPushWardServer(t)
+			createActivity(t, srv.URL, "temp", "Temperature")
+			if got := patchActivity(t, srv.URL, "temp", tt.body); got != tt.wantStatus {
+				t.Errorf("got status %d, want %d", got, tt.wantStatus)
+			}
+		})
+	}
+}
+
+// TestCodeAndQueueSwitchDropInherited: a slug patched into a code or queue
+// card loses the stored fields that template refuses, and one patched out of
+// them loses the code and queue fields, as on the server. A queue keeps its
+// buttons. The same fields sent with the patch are still rejected (above).
+func TestCodeAndQueueSwitchDropInherited(t *testing.T) {
+	const (
+		buttons  = `{"state":"ongoing","content":{"template":"generic","progress":0,"end_date":1800000000,"live_progress":true,"url":"https://example.com","url_action":{"url":"https://example.com"},"secondary_url_action":{"url":"https://example.com/2"},"image_url":"https://example.com/a.png"}}`
+		board    = `{"state":"ongoing","content":{"template":"board","progress":0,"tiles":[{"label":"A","value":"1"}]}}`
+		alarm    = `{"state":"ongoing","content":{"template":"countdown","progress":0,"end_date":1800000000,"alarm":true}}`
+		list     = `{"state":"ongoing","content":{"template":"checklist","progress":0,"items":[{"id":"a","label":"A"}]}}`
+		code     = `{"state":"ongoing","content":{"template":"code","progress":0,"code":"482913","qr":"x","sensitive":true}}`
+		queue    = `{"state":"ongoing","content":{"template":"queue","progress":0,"rows":[{"label":"A"}],"row_progress":"ring","order":"status","auto_end":false}}`
+		toCode   = `{"content":{"template":"code","code":"482913"}}`
+		toQueue  = `{"content":{"template":"queue","rows":[{"label":"A"}]}}`
+		toGauge  = `{"content":{"template":"gauge","value":1,"min_value":0,"max_value":2}}`
+		codeTick = `{"content":{"code":"735190"}}`
+	)
+	for name, steps := range map[string][]string{
+		"generic to code":    {buttons, toCode, codeTick},
+		"board to code":      {board, toCode},
+		"countdown to code":  {alarm, toCode},
+		"checklist to code":  {list, toCode},
+		"queue to code":      {queue, toCode},
+		"generic to queue":   {buttons, toQueue, `{"content":{"rows":[{"label":"A","status":"done"}]}}`},
+		"board to queue":     {board, toQueue},
+		"countdown to queue": {alarm, toQueue},
+		"code to queue":      {code, toQueue},
+		"code to gauge":      {code, toGauge},
+		"queue to gauge":     {queue, toGauge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, _, _ := testutil.MockPushWardServer(t)
+			createActivity(t, srv.URL, "card", "Card")
+			for i, body := range steps {
+				if got := patchActivity(t, srv.URL, "card", body); got != 200 {
+					t.Fatalf("step %d: got status %d, want 200", i, got)
+				}
+			}
+		})
+	}
+}
+
+// TestCodeAndQueueStoreDerivedSummary: a code or queue card stores the
+// server's progress and state, so a caller's out-of-range values are not
+// inherited by a later switch to another template.
+func TestCodeAndQueueStoreDerivedSummary(t *testing.T) {
+	long := `"state":"` + strings.Repeat("x", 257) + `"`
+	for name, seed := range map[string]string{
+		"code progress":  `{"state":"ongoing","content":{"template":"code","progress":5,"code":"482913"}}`,
+		"code state":     `{"state":"ongoing","content":{"template":"code","progress":0,` + long + `,"code":"482913"}}`,
+		"queue progress": `{"state":"ongoing","content":{"template":"queue","progress":5,"rows":[{"label":"A"}]}}`,
+		"queue state":    `{"state":"ongoing","content":{"template":"queue","progress":0,` + long + `,"rows":[{"label":"A"}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, _, _ := testutil.MockPushWardServer(t)
+			createActivity(t, srv.URL, "card", "Card")
+			if got := patchActivity(t, srv.URL, "card", seed); got != 200 {
+				t.Fatalf("seed: got status %d, want 200", got)
+			}
+			if got := patchActivity(t, srv.URL, "card", `{"content":{"template":"generic"}}`); got != 200 {
+				t.Errorf("switch: got status %d, want 200", got)
+			}
+		})
+	}
+}
+
+// TestCodeAndQueueClient sends both templates through the client types, so
+// their wire names are the ones the mock (and the server) read.
+func TestCodeAndQueueClient(t *testing.T) {
+	srv, _, _ := testutil.MockPushWardServer(t)
+	c := pushward.NewClient(srv.URL, "hlk_test")
+	ctx := context.Background()
+	for _, slug := range []string{"locker", "downloads"} {
+		if err := c.CreateActivity(ctx, slug, slug, 5, 3600, 0); err != nil {
+			t.Fatalf("create %s: %v", slug, err)
+		}
+	}
+	end := time.Now().Add(10 * time.Minute).Unix()
+	if err := c.UpdateActivity(ctx, "locker", pushward.UpdateRequest{State: pushward.StateOngoing, Content: pushward.Content{
+		Template: pushward.TemplateCode, Code: "482 913", QR: "P|486|482913", Sensitive: pushward.BoolPtr(true), EndDate: &end,
+	}}); err != nil {
+		t.Fatalf("code: %v", err)
+	}
+	if err := c.PatchActivity(ctx, "locker", pushward.PatchRequest{Content: &pushward.ContentPatch{Code: pushward.StringPtr("735190")}}); err != nil {
+		t.Fatalf("code patch: %v", err)
+	}
+	ring := pushward.QueueRowProgressRing
+	if err := c.UpdateActivity(ctx, "downloads", pushward.UpdateRequest{State: pushward.StateOngoing, Content: pushward.Content{
+		Template: pushward.TemplateQueue,
+		Rows: []pushward.QueueRow{
+			{Label: "ubuntu.iso", Progress: pushward.Float64Ptr(0.4), Value: "12 MB/s"},
+			{Label: "notes.txt", Status: pushward.QueueRowDone},
+		},
+		Order: pushward.QueueOrderStatus, AutoEnd: pushward.BoolPtr(false),
+	}}); err != nil {
+		t.Fatalf("queue: %v", err)
+	}
+	if err := c.PatchActivity(ctx, "downloads", pushward.PatchRequest{Content: &pushward.ContentPatch{RowProgress: &ring}}); err != nil {
+		t.Fatalf("queue patch: %v", err)
+	}
+	bad := pushward.PatchRequest{Content: &pushward.ContentPatch{Rows: []pushward.QueueRow{{Label: "x", Status: "running"}}}}
+	var he *pushward.HTTPError
+	if err := c.PatchActivity(ctx, "downloads", bad); !errors.As(err, &he) || he.StatusCode != http.StatusBadRequest {
+		t.Errorf("unknown status: err = %v, want a 400 *HTTPError", err)
+	}
+}

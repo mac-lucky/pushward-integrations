@@ -147,7 +147,9 @@ func TestWidgetContent_TemplateFieldsRoundTrip(t *testing.T) {
 			Storage:  &FlowNode{Rate: Float64Ptr(-300), Level: Float64Ptr(78)},
 			Exchange: &FlowNode{Rate: Float64Ptr(-1200)},
 		},
-		Cells: []*float64{Float64Ptr(3), nil, Float64Ptr(0), nil, nil, Float64Ptr(1.5), Float64Ptr(7)},
+		Cells:    []*float64{Float64Ptr(3), nil, Float64Ptr(0), nil, nil, Float64Ptr(1.5), Float64Ptr(7)},
+		Segments: IntPtr(5),
+		Checks:   []WidgetCheck{{Label: "Backups", Severity: SeveritySuccess}, {Label: "Disk", Severity: SeverityWarning}},
 	}
 
 	first, err := json.Marshal(in)
@@ -170,7 +172,7 @@ func TestWidgetContent_TemplateFieldsRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(first, &keys); err != nil {
 		t.Fatalf("key decode: %v", err)
 	}
-	for _, k := range []string{"points", "start_date", "end_date", "expired_text", "subtitle_timer", "devices", "periods", "flow", "cells"} {
+	for _, k := range []string{"points", "start_date", "end_date", "expired_text", "subtitle_timer", "devices", "periods", "flow", "cells", "segments", "checks"} {
 		if _, ok := keys[k]; !ok {
 			t.Errorf("missing wire key %q in %s", k, first)
 		}
@@ -187,6 +189,12 @@ func TestWidgetContent_TemplateFieldsRoundTrip(t *testing.T) {
 	}
 	if ts := out.StatRows[0].Timer; ts == nil || !ts.Date.Equal(end) {
 		t.Errorf("stat_rows[0].timer = %v, want date %v", ts, end)
+	}
+	if got := string(keys["checks"]); got != `[{"label":"Backups","severity":"success"},{"label":"Disk","severity":"warning"}]` {
+		t.Errorf("checks = %s", got)
+	}
+	if got := string(keys["segments"]); got != "5" {
+		t.Errorf("segments = %s, want 5", got)
 	}
 }
 
