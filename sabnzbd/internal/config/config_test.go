@@ -136,3 +136,31 @@ func TestLoadRejectsAPollIntervalBelowASecond(t *testing.T) {
 		})
 	}
 }
+
+// Any other template used to reach the server and fail the seed, or draw a
+// card with no rows; now it fails at startup.
+func TestLoadTemplate(t *testing.T) {
+	for _, v := range []string{"generic", "timeline", "queue"} {
+		path := baseEnv(t)
+		t.Setenv("PUSHWARD_SABNZBD_TEMPLATE", v)
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", v, err)
+		}
+		if cfg.SABnzbd.Template != v {
+			t.Errorf("template = %q, want %q", cfg.SABnzbd.Template, v)
+		}
+	}
+	for _, v := range []string{"steps", "Queue", "gauge"} {
+		path := baseEnv(t)
+		t.Setenv("PUSHWARD_SABNZBD_TEMPLATE", v)
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "sabnzbd.template") {
+			t.Errorf("%s: err = %v, want a sabnzbd.template error", v, err)
+		}
+	}
+	baseEnv(t)
+	t.Setenv("PUSHWARD_SABNZBD_TEMPLATE", "")
+	if _, err := Load(writeConfig(t, "sabnzbd:\n  template: steps\n")); err == nil {
+		t.Error("template steps from the file was accepted")
+	}
+}

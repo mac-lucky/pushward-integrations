@@ -17,15 +17,20 @@ type QueueSlot struct {
 	Filename string `json:"filename"`
 	NzoID    string `json:"nzo_id"`
 	Status   string `json:"status"`
+	// Percentage (whole percent), SizeLeft ("1.2 GB") and TimeLeft ("0:12:05")
+	// are strings on the wire, as SABnzbd sends them.
+	Percentage string `json:"percentage"`
+	SizeLeft   string `json:"sizeleft"`
+	TimeLeft   string `json:"timeleft"`
 }
 
 // SABnzbd sets this on the slot for display only; the job's own status stays
 // "Queued". Matching the slot's "labels" entry instead would break, as that one
 // is translated.
-const statusPropagating = "Propagating"
+const SlotPropagating = "Propagating"
 
 // Top-level queue statuses the tracker branches on. A separate namespace from
-// per-slot statuses like statusPropagating.
+// per-slot statuses like SlotPropagating.
 const (
 	StatusIdle   = "Idle"
 	StatusPaused = "Paused"
@@ -38,7 +43,7 @@ const (
 func (q *Queue) Propagating() int {
 	n := 0
 	for _, s := range q.Slots {
-		if s.Status == statusPropagating {
+		if s.Status == SlotPropagating {
 			n++
 		}
 	}

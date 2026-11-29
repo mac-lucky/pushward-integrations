@@ -91,7 +91,10 @@ type Tracker struct {
 	lastSendTime time.Time
 	// Zero whenever the queue is not held; otherwise when the hold started.
 	propagatingSince time.Time
-	shuttingDown     atomic.Bool
+	// sessionStart is when this session began: history entries finished
+	// before it are not the session's jobs.
+	sessionStart time.Time
+	shuttingDown atomic.Bool
 }
 
 func New(cfg *config.Config, sab *sabnzbd.Client, pw *pushward.Client) *Tracker {
@@ -107,6 +110,10 @@ func (t *Tracker) Cleanup(ctx context.Context) {
 		// without this it lingers on the Lock Screen for another cleanup_delay
 		// after every restart.
 		DismissalTTL: pushward.IntPtr(0),
+	}
+	if req.Content.Template == pushward.TemplateQueue {
+		// A queue needs a row, even to end; a card left from another template has none.
+		req.Content.Rows = []pushward.QueueRow{{Label: "Dismissed", Status: pushward.QueueRowDone}}
 	}
 	if err := t.pw.UpdateActivity(ctx, slug, req); err != nil {
 		slog.Info("no stale activity to clean up")
@@ -302,6 +309,16 @@ func (t *Tracker) sendSeed(ctx context.Context, progress float64, state, icon, a
 		}
 	}
 	content.LiveProgress, content.EndDate = liveProgress(template, remainingSeconds)
+	if template == pushward.TemplateQueue {
+		// The bridge waits out post-processing and ends the card itself, so the
+		// server's auto-end must not end it when the last download is done.
+		content.Rows, content.Subtitle = t.queueFrame(ctx, state, remainingSeconds)
+		if len(content.Rows) == 0 {
+			content.Rows = []pushward.QueueRow{{Label: state, Status: pushward.QueueRowPending}}
+		}
+		content.State, content.RemainingTime = "", nil
+		content.Order, content.RowProgress, content.AutoEnd = pushward.QueueOrderStatus, pushward.QueueRowProgressBar, pushward.BoolPtr(false)
+	}
 
 	if err := t.pw.UpdateActivity(ctx, slug, pushward.UpdateRequest{
 		State:   activityState,
@@ -350,6 +367,12 @@ func (t *Tracker) send(ctx context.Context, progress float64, state, icon, accen
 		}
 	}
 	contentPatch.LiveProgress, contentPatch.EndDate = liveProgress(template, remainingSeconds)
+	if template == pushward.TemplateQueue {
+		var sub string
+		contentPatch.Rows, sub = t.queueFrame(ctx, state, remainingSeconds)
+		contentPatch.Subtitle = pushward.StringPtr(sub)
+		contentPatch.Progress, contentPatch.State, contentPatch.RemainingTime = nil, nil, nil
+	}
 
 	req := pushward.PatchRequest{
 		State:   activityState,
@@ -378,7 +401,8 @@ func (t *Tracker) track(ctx context.Context, resumed bool) {
 	t.lastSendTime = time.Time{}
 	t.propagatingSince = time.Time{}
 
-	sessionStart := time.Now()
+	t.sessionStart = time.Now()
+	sessionStart := t.sessionStart
 
 	endedTTL := int(t.cfg.PushWard.CleanupDelay.Seconds())
 	staleTTL := int(t.cfg.PushWard.StaleTimeout.Seconds())
@@ -474,6 +498,11 @@ func (t *Tracker) track(ctx context.Context, resumed bool) {
 	// Download is done: clear any live_progress carried over from the last
 	// downloading tick so the completed frame renders a static full bar.
 	finalContent.LiveProgress, finalContent.EndDate = liveProgress(t.cfg.SABnzbd.Template, nil)
+	if t.cfg.SABnzbd.Template == pushward.TemplateQueue {
+		// The summary moves to the subtitle; the rows say what finished and what failed.
+		finalContent.Rows, finalContent.Subtitle = t.queueFrame(ctx, stateStr, nil)
+		finalContent.State = ""
+	}
 
 	// Two-phase end: ONGOING with final content -> short display -> ENDED
 	if resumed {

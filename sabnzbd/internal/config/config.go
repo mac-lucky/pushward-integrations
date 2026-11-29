@@ -6,6 +6,7 @@ import (
 	"time"
 
 	sharedconfig "github.com/mac-lucky/pushward-integrations/shared/config"
+	"github.com/mac-lucky/pushward-integrations/shared/pushward"
 )
 
 type Config struct {
@@ -88,6 +89,11 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.SABnzbd.APIKey == "" {
 		return nil, fmt.Errorf("sabnzbd.api_key is required (set PUSHWARD_SABNZBD_API_KEY)")
+	}
+	switch cfg.SABnzbd.Template {
+	case pushward.TemplateGeneric, pushward.TemplateTimeline, pushward.TemplateQueue:
+	default:
+		return nil, fmt.Errorf("sabnzbd.template must be generic, timeline or queue (got %q)", cfg.SABnzbd.Template)
 	}
 
 	// Shared validation

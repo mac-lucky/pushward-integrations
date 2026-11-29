@@ -24,7 +24,7 @@ SABnzbd (NZB added)  --webhook-->  pushward-sabnzbd  --REST-->  PushWard server 
 - **Live download readout** - progress, speed (MB/s), and an ETA countdown derived from SABnzbd's `timeleft`.
 - **Post-processing phases** - Verifying, Repairing, Extracting, and Moving each render with a distinct SF Symbol icon.
 - **Completion summary** - total size, average speed, and unpack time, e.g. `1.2 GB · 45 MB/s avg · unpack 2m 3s`.
-- **Two templates** - `generic` (default) or `timeline`, which renders a download-speed sparkline.
+- **Three templates** - `generic` (default), `timeline`, which renders a download-speed sparkline, or `queue`, one row per NZB.
 - **Paused state** - reflects SABnzbd pause/resume on the activity.
 - **Resume on startup** - picks up an in-progress download or unpack after a restart; otherwise clears a stale activity.
 - **Two-phase end** - sends a final ONGOING frame (so the APNs push-update token delivers it), then ENDED to dismiss.
@@ -110,7 +110,7 @@ Settings come from a YAML file (`-config`) and/or environment variables. **Env v
 | `PUSHWARD_URL` | `pushward.url` | PushWard server base URL (public: `https://api.pushward.app`). | **Yes** |
 | `PUSHWARD_API_KEY` | `pushward.api_key` | PushWard integration key (`hlk_` prefix); the single tenant key for all pushes. | **Yes** |
 | `PUSHWARD_SABNZBD_WEBHOOK_SECRET` | `sabnzbd.webhook_secret` | Shared secret; when set, `/webhook` requires a matching `X-Webhook-Secret` header. Empty = unauthenticated (logged as a warning). | No (empty) |
-| `PUSHWARD_SABNZBD_TEMPLATE` | `sabnzbd.template` | Live Activity template: `generic` (default) or `timeline`. | No (`generic`) |
+| `PUSHWARD_SABNZBD_TEMPLATE` | `sabnzbd.template` | Live Activity template: `generic` (default), `timeline` or `queue`. Anything else fails at startup. | No (`generic`) |
 | `PUSHWARD_SERVER_ADDRESS` | `server.address` | HTTP listen address for `/webhook`, `/health`, `/ready`. | No (`:8090`) |
 | `PUSHWARD_PRIORITY` | `pushward.priority` | Activity priority, validated 0-10. | No (`1`) |
 | `PUSHWARD_CLEANUP_DELAY` | `pushward.cleanup_delay` | Server `ended_ttl`: how long the finished activity lingers before the server deletes the row and iOS drops the Lock Screen card. Apple caps dismissal at 4h. `0` sends nothing and lets the server decide, so it does not mean "dismiss immediately". | No (`15m`) |
@@ -139,6 +139,12 @@ sabnzbd:
 | `sabnzbd.timeline.smoothing` | Smooth the sparkline curve. | `true` |
 | `sabnzbd.timeline.scale` | Y-axis scale: `linear` or `logarithmic`. | `linear` |
 | `sabnzbd.timeline.decimals` | Value-label precision (0-10). | `0` |
+
+### Queue display (template: `queue`)
+
+With `template: queue` the card lists the session's NZBs, one row each, up to 8: the one downloading with its percentage and size left, the queued ones waiting (`Paused` or `Propagating` where SABnzbd says so), the ones being verified, repaired or extracted with that step, and the ones this session finished, done with their size or failed. Failed rows go to the top. Past 8, the finished ones go first and then the last of the queue, counted as `+3 queued` in the subtitle. The state line (`45.0 MB/s`, `Extracting...`) and the ETA move to the subtitle, since a queue card's state is the server's count of finished rows (`2 of 5`). The final frame keeps the summary there. The bridge still ends the card itself after post-processing, so the server's auto-end is off. Each frame reads the queue and the last 20 history entries once more.
+
+It needs PushWard 1.34.0 on iOS or 1.8.0 on Android. Older apps draw a generic card with `2 of 5` and a bar where every NZB counts the same whatever its size, and without the speed or the ETA countdown.
 
 > **Accepted but unused by this bridge:** `server.metrics_address` exists in the shared config but this bridge starts no metrics server, so there is nothing to scrape.
 
