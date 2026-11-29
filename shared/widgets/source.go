@@ -79,10 +79,11 @@ type StatListSourceFunc func(ctx context.Context) ([]pushward.StatRow, error)
 func (f StatListSourceFunc) Rows(ctx context.Context) ([]pushward.StatRow, error) { return f(ctx) }
 
 // ChecksSource produces a status widget's checks, one mark each, in the order
-// they are drawn. The manager keeps the first pushward.MaxWidgetChecks and
-// sets the widget's severity and label from them (pushward.SummarizeChecks),
-// which is what app versions from before checks draw. Return ErrNoData, or no
-// checks, to leave the stored marks as they are for this tick.
+// they are drawn. The manager draws the first pushward.MaxWidgetChecks and
+// sets the widget's severity and label from all of them
+// (pushward.SummarizeChecks), which is what app versions from before checks
+// draw. Return ErrNoData, or no checks, to leave the stored marks as they are
+// for this tick.
 type ChecksSource interface {
 	Checks(ctx context.Context) ([]pushward.WidgetCheck, error)
 }

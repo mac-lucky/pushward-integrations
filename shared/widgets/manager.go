@@ -647,8 +647,8 @@ func (m *Manager) runChecks(ctx context.Context, spec *Spec, logger *slog.Logger
 	}
 }
 
-// pollChecks reads the source and keeps the server's 20 checks, logging what
-// it drops.
+// pollChecks reads the source, logging when it returns more checks than a
+// widget draws.
 func pollChecks(ctx context.Context, spec *Spec, logger *slog.Logger) ([]pushward.WidgetCheck, error) {
 	checks, err := spec.ChecksSource.Checks(ctx)
 	if err != nil {
@@ -658,17 +658,17 @@ func pollChecks(ctx context.Context, spec *Spec, logger *slog.Logger) ([]pushwar
 		return nil, err
 	}
 	if len(checks) > pushward.MaxWidgetChecks {
-		logger.Warn("more checks than a widget holds, dropping the rest", "checks", len(checks), "cap", pushward.MaxWidgetChecks)
-		checks = checks[:pushward.MaxWidgetChecks]
+		logger.Warn("more checks than a widget draws, dropping the marks past the cap", "checks", len(checks), "cap", pushward.MaxWidgetChecks)
 	}
 	return checks, nil
 }
 
-// checksContent is the static content plus the checks and, for the apps that
-// draw only those, their summary as the widget's severity and label.
+// checksContent is the static content plus the first 20 checks and, for the
+// apps that draw only those, the summary of all of them as the widget's
+// severity and label, so a check past the cap still counts.
 func checksContent(base pushward.WidgetContent, checks []pushward.WidgetCheck) pushward.WidgetContent {
 	out := base
-	out.Checks = checks
+	out.Checks = checks[:min(len(checks), pushward.MaxWidgetChecks)]
 	if len(checks) > 0 {
 		out.Severity, out.Label = pushward.SummarizeChecks(checks)
 	}

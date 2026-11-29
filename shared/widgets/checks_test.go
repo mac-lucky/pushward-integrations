@@ -42,8 +42,8 @@ func TestManager_Checks_CreateCarriesSummary(t *testing.T) {
 	if !slices.Equal(got.Checks, checks[:pushward.MaxWidgetChecks]) {
 		t.Errorf("checks = %+v, want the first %d", got.Checks, pushward.MaxWidgetChecks)
 	}
-	if got.Severity != pushward.SeverityCritical || got.Label != "19 of 20 OK" {
-		t.Errorf("severity, label = %q, %q, want critical, \"19 of 20 OK\"", got.Severity, got.Label)
+	if got.Severity != pushward.SeverityCritical || got.Label != "21 of 22 OK" {
+		t.Errorf("severity, label = %q, %q, want critical, \"21 of 22 OK\" over all 22", got.Severity, got.Label)
 	}
 }
 
