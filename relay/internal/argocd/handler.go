@@ -14,6 +14,7 @@ import (
 	"github.com/mac-lucky/pushward-integrations/relay/internal/auth"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/client"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/config"
+	"github.com/mac-lucky/pushward-integrations/relay/internal/healthwidget"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/humautil"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/lifecycle"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/metrics"
@@ -377,6 +378,15 @@ func (h *Handler) contentURLs(appName, repoURL, revision string) (string, string
 	return url, secondaryURL
 }
 
+// widgetSeverity is an event's mark on the ?widget health widget.
+var widgetSeverity = map[string]string{
+	"sync-running":    pushward.SeverityInfo,
+	"sync-succeeded":  pushward.SeveritySuccess,
+	"deployed":        pushward.SeveritySuccess,
+	"sync-failed":     pushward.SeverityCritical,
+	"health-degraded": pushward.SeverityWarning,
+}
+
 // slugForApp derives a stable, URL-safe activity slug from an ArgoCD app name.
 func slugForApp(appName string) string {
 	return text.Slug("argocd-", appName)
@@ -395,6 +405,13 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 	userKey := auth.KeyFromContext(ctx)
 	log := slog.With("tenant", auth.KeyHash(userKey))
 	ctx = metrics.WithProvider(ctx, "argocd")
+
+	// The widget is its own surface, so channels does not hold it back.
+	if sev, ok := widgetSeverity[payload.Event]; ok {
+		defer healthwidget.Update(ctx, h.store, h.clients, userKey, log, healthwidget.Check{
+			Source: "ArgoCD", ID: payload.App, Label: payload.App, Severity: sev,
+		})
+	}
 
 	// ArgoCD is Live-Activity-only with no notification path, so
 	// channels=notification has nothing to fall back to.

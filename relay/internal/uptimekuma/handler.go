@@ -15,6 +15,7 @@ import (
 	"github.com/mac-lucky/pushward-integrations/relay/internal/auth"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/client"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/config"
+	"github.com/mac-lucky/pushward-integrations/relay/internal/healthwidget"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/humautil"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/lifecycle"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/metrics"
@@ -85,6 +86,12 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 		return humautil.NewOK(), nil
 	}
 
+	if sev, ok := widgetSeverity[payload.Heartbeat.Status]; ok {
+		defer healthwidget.Update(ctx, h.store, h.clients, userKey, log, healthwidget.Check{
+			Source: "Uptime Kuma", ID: strconv.Itoa(payload.Monitor.ID), Label: payload.Monitor.Name, Severity: sev,
+		})
+	}
+
 	var err error
 	switch payload.Heartbeat.Status {
 	case 0: // DOWN
@@ -104,6 +111,10 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 	}
 	return humautil.NewOK(), nil
 }
+
+// widgetSeverity is a heartbeat status's mark on the ?widget health widget:
+// DOWN, UP and PENDING; maintenance is the test event and draws none.
+var widgetSeverity = map[int]string{0: pushward.SeverityCritical, 1: pushward.SeveritySuccess, 2: pushward.SeverityWarning}
 
 func (h *Handler) slugAndKey(p *uptimekumaPayload) (slug, mapKey, monitorIDStr string) {
 	monitorIDStr = strconv.Itoa(p.Monitor.ID)

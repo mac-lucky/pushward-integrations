@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -436,5 +437,65 @@ func TestGiteaCompletionIncludesAConcurrentSibling(t *testing.T) {
 	}
 	if steps != 2 {
 		t.Fatalf("total_steps = %d, want both jobs in the summary", steps)
+	}
+}
+
+// ?template=queue: parallel jobs each get a row, and a failed one shows while
+// the others still run instead of only in the run's final frame.
+func TestGiteaQueueTemplate(t *testing.T) {
+	h, calls, mu := newHandler(t)
+	const path = "/gitea?template=queue"
+
+	send(t, h, path, runBody("requested", "queued", "", 42))
+	send(t, h, path, jobBody("in_progress", "in_progress", "", "Lint", 100, 42))
+	send(t, h, path, jobBody("in_progress", "in_progress", "", "Test (unit)", 101, 42))
+	send(t, h, path, jobBody("queued", "queued", "", "Build", 102, 42))
+	send(t, h, path, jobBody("completed", "completed", "failure", "Test (unit)", 101, 42))
+
+	recorded := testutil.GetCalls(calls, mu)
+	var seed, last pushward.UpdateRequest
+	testutil.UnmarshalBody(t, recorded[1].Body, &seed)
+	if seed.Content.Template != pushward.TemplateSteps || seed.Content.State != "Queued" {
+		t.Errorf("seed with no jobs = %s %q, want the steps placeholder", seed.Content.Template, seed.Content.State)
+	}
+	testutil.UnmarshalBody(t, recorded[len(recorded)-1].Body, &last)
+	c := last.Content
+	if c.Template != pushward.TemplateQueue || c.Order != pushward.QueueOrderStatus || c.AutoEnd == nil || *c.AutoEnd {
+		t.Fatalf("frame = %s order %q auto_end %v, want queue, status order, auto_end false", c.Template, c.Order, c.AutoEnd)
+	}
+	want := []pushward.QueueRow{
+		{Label: "Lint", Status: pushward.QueueRowActive},
+		{Label: "Test (unit)", Status: pushward.QueueRowFailed, Value: "failure"},
+		{Label: "Build", Status: pushward.QueueRowPending},
+	}
+	if !slices.Equal(c.Rows, want) {
+		t.Errorf("rows = %+v, want %+v", c.Rows, want)
+	}
+	if c.Icon != stepIcon || c.AccentColor != pushward.ColorBlue || !strings.HasPrefix(c.URL, "https://gitea.example.com/") || c.Subtitle == "" {
+		t.Errorf("icon, accent, url, subtitle = %q, %q, %q, %q, want the steps card's", c.Icon, c.AccentColor, c.URL, c.Subtitle)
+	}
+
+	send(t, h, path, jobBody("completed", "completed", "success", "Lint", 100, 42))
+	send(t, h, path, jobBody("completed", "completed", "success", "Build", 102, 42))
+	send(t, h, path, runBody("completed", "completed", "failure", 42))
+	time.Sleep(100 * time.Millisecond)
+	end := lastEnded(t, testutil.GetCalls(calls, mu))
+	if end.Content.Template != pushward.TemplateQueue || end.Content.AccentColor != pushward.ColorRed || len(end.Content.Rows) != 3 {
+		t.Errorf("end = %s accent %q with %d rows, want a red queue of 3", end.Content.Template, end.Content.AccentColor, len(end.Content.Rows))
+	}
+}
+
+// Nine job groups do not fit a queue, so the card stays on the steps ladder.
+func TestGiteaQueueTemplateFallsBackAboveEightGroups(t *testing.T) {
+	h, calls, mu := newHandler(t)
+	send(t, h, "/gitea?template=queue", runBody("requested", "queued", "", 42))
+	for i := range 9 {
+		send(t, h, "/gitea?template=queue", jobBody("queued", "queued", "", fmt.Sprintf("job %d", i), int64(100+i), 42))
+	}
+	recorded := testutil.GetCalls(calls, mu)
+	var last pushward.UpdateRequest
+	testutil.UnmarshalBody(t, recorded[len(recorded)-1].Body, &last)
+	if last.Content.Template != pushward.TemplateSteps || last.Content.TotalSteps == nil || *last.Content.TotalSteps != 9 {
+		t.Errorf("frame = %s total_steps %v, want steps with 9", last.Content.Template, last.Content.TotalSteps)
 	}
 }

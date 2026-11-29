@@ -155,7 +155,8 @@ func (h *Handler) handleRun(ctx context.Context, userKey string, log *slog.Logge
 			return err
 		}
 
-		content := h.runningContent(p.Repository.FullName, &rec, parseJobs(group), p.Action)
+		jobs := parseJobs(group)
+		content := queueContent(ctx, h.runningContent(p.Repository.FullName, &rec, jobs, p.Action), jobs)
 		if err := pwClient.UpdateActivity(ctx, slug, pushward.UpdateRequest{State: pushward.StateOngoing, Content: content}); err != nil {
 			log.Error("failed to update activity", "slug", slug, "error", err)
 			return err
@@ -208,7 +209,8 @@ func (h *Handler) runCompleted(ctx context.Context, userKey string, log *slog.Lo
 	if fresh := h.getGroup(ctx, log, userKey, slug); fresh != nil {
 		group = fresh
 	}
-	content := h.completedContent(p.Repository.FullName, &rec, run.Conclusion, parseJobs(group))
+	jobs := parseJobs(group)
+	content := queueContent(ctx, h.completedContent(p.Repository.FullName, &rec, run.Conclusion, jobs), jobs)
 	h.ender.ScheduleEnd(userKey, slug, slug, content)
 	log.Info("gitea run completed", "slug", slug, "run_id", run.ID, "conclusion", run.Conclusion)
 	return nil
@@ -285,6 +287,7 @@ func (h *Handler) handleJob(ctx context.Context, userKey string, log *slog.Logge
 		TotalSteps:   pushward.IntPtr(info.TotalSteps),
 	}
 	content.StepRows, content.StepLabels = stepRowsLabels(info)
+	content = queueContent(ctx, content, jobs)
 
 	if err := pwClient.UpdateActivity(ctx, slug, pushward.UpdateRequest{State: pushward.StateOngoing, Content: content}); err != nil {
 		log.Error("failed to update activity", "slug", slug, "error", err)
@@ -354,6 +357,33 @@ func (h *Handler) completedContent(repoFull string, rec *runRecord, conclusion s
 		content.TotalSteps = pushward.IntPtr(1)
 	}
 	return content
+}
+
+// queueContent turns a steps frame into the queue card, one row per job, when
+// the request asked for it (?template=queue) and the jobs fit (ci.QueueRows);
+// otherwise, and with no jobs yet, the steps frame goes out as it is. Order is
+// by status so a failed job moves to the top while the others still run. The
+// run's completion and the Ender own the end, so the server's auto-end is off:
+// it could fire between the last job and the run's final frame.
+func queueContent(ctx context.Context, steps pushward.Content, jobs []jobRecord) pushward.Content {
+	if overrides.FromContext(ctx).Template() != overrides.TemplateQueue {
+		return steps
+	}
+	rows, ok := ci.QueueRows(toCIJobs(jobs))
+	if !ok {
+		return steps
+	}
+	return pushward.Content{
+		Template:     pushward.TemplateQueue,
+		Icon:         steps.Icon,
+		Subtitle:     steps.Subtitle,
+		AccentColor:  steps.AccentColor,
+		URL:          steps.URL,
+		SecondaryURL: steps.SecondaryURL,
+		Rows:         rows,
+		Order:        pushward.QueueOrderStatus,
+		AutoEnd:      pushward.BoolPtr(false),
+	}
 }
 
 // ---- Forgejo (action_run_* completion events) ----

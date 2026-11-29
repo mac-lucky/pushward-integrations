@@ -2,8 +2,9 @@
 // that let a webhook URL change a provider's delivery behavior for a single
 // request: channels (which delivery surfaces may be used), priority (the
 // CreateActivity priority), level (the notification interruption level), and
-// ack with ack_repeat and ack_expire (alerts repeat until acknowledged), and
-// retract (a clear takes the alert's notification back). An
+// ack with ack_repeat and ack_expire (alerts repeat until acknowledged),
+// retract (a clear takes the alert's notification back), template (an opt-in
+// card) and widget (a health widget the events also feed). An
 // explicit param always wins over provider-computed values and static config;
 // absent params leave today's behavior unchanged.
 package overrides
@@ -12,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -37,6 +39,34 @@ type Overrides struct {
 	ack *Ack
 	// retract is set when the request asked for clears to retract (retract=1).
 	retract bool
+	// template is the Live Activity template the request opted into, empty
+	// for the provider's own.
+	template string
+	// widget is the slug of the health widget the request also feeds.
+	widget string
+}
+
+// TemplateQueue is the one value of the template param: the queue card on the
+// routes that offer one (Gitea, Proxmox vzdump). Other routes ignore it.
+const TemplateQueue = "queue"
+
+// widgetSlug is pushward-server's widget slug pattern.
+var widgetSlug = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
+
+// Template returns the template the request opted into, "" for none.
+func (o *Overrides) Template() string {
+	if o == nil {
+		return ""
+	}
+	return o.template
+}
+
+// Widget returns the health widget slug the request feeds, "" for none.
+func (o *Overrides) Widget() string {
+	if o == nil {
+		return ""
+	}
+	return o.widget
 }
 
 // Ack is the acknowledge override: an alert notification repeats every
@@ -177,6 +207,21 @@ func Parse(q url.Values) (*Overrides, error) {
 			return nil, fmt.Errorf("invalid retract %q: must be 1 or 0", raw)
 		}
 		o.retract = b
+	}
+
+	if q.Has("template") {
+		if raw := strings.TrimSpace(q.Get("template")); raw != TemplateQueue {
+			return nil, fmt.Errorf("invalid template %q: the only value is queue", raw)
+		}
+		o.template = TemplateQueue
+	}
+
+	if q.Has("widget") {
+		raw := strings.TrimSpace(q.Get("widget"))
+		if !widgetSlug.MatchString(raw) {
+			return nil, fmt.Errorf("invalid widget %q: 1-128 letters, digits, _ or -, starting with a letter or digit", raw)
+		}
+		o.widget = raw
 	}
 	return o, nil
 }

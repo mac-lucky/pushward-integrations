@@ -1,11 +1,13 @@
 package proxmox
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -120,6 +122,68 @@ func (h *Handler) handleVzdump(ctx context.Context, userKey string, log *slog.Lo
 	return h.handleJob(ctx, userKey, log, p, backupJob, p.JobID)
 }
 
+var vzdumpColumn = regexp.MustCompile(`\S+`)
+
+// vzdumpRows reads the guests out of a vzdump message's Details table, the
+// "VMID Name Status Time Size" header and its rows up to the first blank line,
+// as queue rows: "100 web01", done with its size for ok, failed with its time
+// for err. PVE pads every cell to its column, so a cell is the text under its
+// header word, and an empty one (no size on a failure) stays empty. ok is
+// false unless there are 2-8 guests and every row reads cleanly; one guest
+// keeps the steps card, which already says it all.
+func vzdumpRows(message string) (rows []pushward.QueueRow, ok bool) {
+	lines := strings.Split(message, "\n")
+	head := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, "VMID ") })
+	if head < 0 {
+		return nil, false
+	}
+	// Column starts by header word; the header is ASCII, so bytes are runes.
+	cols := vzdumpColumn.FindAllStringIndex(lines[head], -1)
+	at := make(map[string]int, len(cols))
+	for i, c := range cols {
+		at[lines[head][c[0]:c[1]]] = i
+	}
+	cell := func(row []rune, name string) string {
+		i, found := at[name]
+		if !found || cols[i][0] >= len(row) {
+			return ""
+		}
+		end := len(row)
+		if i+1 < len(cols) {
+			end = min(end, cols[i+1][0])
+		}
+		return strings.TrimSpace(string(row[cols[i][0]:end]))
+	}
+	for _, name := range []string{"VMID", "Name", "Status", "Time", "Size"} {
+		if _, found := at[name]; !found {
+			return nil, false
+		}
+	}
+	for _, l := range lines[head+1:] {
+		if strings.TrimSpace(l) == "" {
+			break
+		}
+		r := []rune(l)
+		row := pushward.QueueRow{Label: strings.TrimSpace(cell(r, "VMID") + " " + cell(r, "Name"))}
+		switch cell(r, "Status") {
+		case "ok":
+			row.Status, row.Value = pushward.QueueRowDone, cell(r, "Size")
+		case "err":
+			row.Status, row.Value = pushward.QueueRowFailed, cmp.Or(cell(r, "Time"), "err")
+		default:
+			return nil, false
+		}
+		if cell(r, "VMID") == "" {
+			return nil, false
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) < 2 || len(rows) > pushward.MaxQueueRows {
+		return nil, false
+	}
+	return pushward.ClampQueueRows(rows), true
+}
+
 // Proxmox replication job IDs are <vmid>-<index> (e.g. 100-0) and may be
 // single-quoted ("Replication job '100-0' ...", "Replication Job: '100-0'
 // failed"). Capture the full id including the hyphen; tolerate quotes and the
@@ -182,6 +246,21 @@ func (h *Handler) handleJob(ctx context.Context, userKey string, log *slog.Logge
 		content.AccentColor, content.CurrentStep = pushward.ColorBlue, pushward.IntPtr(1)
 	case failed:
 		content.State, content.Icon, content.AccentColor = kind.failed, "xmark.circle.fill", pushward.ColorRed
+	}
+	// ?template=queue: one row per guest, so the card says which one failed.
+	// The ender ends it, hence no auto-end.
+	if kind == backupJob && !starting && ov.Template() == overrides.TemplateQueue {
+		if rows, ok := vzdumpRows(p.Message); ok {
+			content = pushward.Content{
+				Template:    pushward.TemplateQueue,
+				Icon:        content.Icon,
+				Subtitle:    content.Subtitle,
+				AccentColor: content.AccentColor,
+				Rows:        rows,
+				Order:       pushward.QueueOrderStatus,
+				AutoEnd:     pushward.BoolPtr(false),
+			}
+		}
 	}
 
 	// Cancel a pending end from an earlier run on this key, so it cannot end

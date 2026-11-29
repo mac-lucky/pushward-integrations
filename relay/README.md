@@ -291,8 +291,10 @@ Append query parameters to a webhook URL to override how the relay handles that 
 | `ack_repeat` | seconds, `30`-`3600` (default `300`) | How often the alert repeats. Needs `ack=1`. |
 | `ack_expire` | seconds, `60`-`10800` (default `3600`) | How long it keeps repeating if nobody acknowledges it. Needs `ack=1`. |
 | `retract` | `1` or `0` | `1` takes a resolved alert's push back off the devices instead of sending "Resolved" over it. See [Retracted alerts](#retracted-alerts-retract1). |
+| `template` | `queue` | Draws the card as a queue, one row per job or guest: [Gitea](#gitea) and Proxmox [backups](#proxmox-ve). Other routes ignore it. Needs PushWard 1.34.0 on iOS or 1.8.0 on Android. |
+| `widget` | a widget slug: 1-128 letters, digits, `_` or `-`, starting with a letter or digit | Also keeps a status widget with one mark per monitor, endpoint or app: Uptime Kuma, Gatus and ArgoCD. See [Health widget](#health-widget-widgetslug). |
 
-An unknown `channels` value, an out-of-range or non-integer `priority`, an invalid `level`, an `ack` or `retract` that is not `1`/`0`, an `ack_repeat` or `ack_expire` out of range or without `ack=1`, and `ack=1` with `level=passive` (a passive push doesn't alert, so there is nothing to repeat) return `400` before the handler runs.
+An unknown `channels` value, an out-of-range or non-integer `priority`, an invalid `level`, an `ack` or `retract` that is not `1`/`0`, an `ack_repeat` or `ack_expire` out of range or without `ack=1`, `ack=1` with `level=passive` (a passive push doesn't alert, so there is nothing to repeat), a `template` other than `queue` and a `widget` that is not a valid slug return `400` before the handler runs.
 
 Example: deliver Komodo as notifications only, at priority 8, with a passive interruption level:
 
@@ -346,6 +348,26 @@ Backrest sends no push for a success under the default channels, so a failure pu
 A Radarr or Sonarr manual-interaction push sent with `retract=1` is recorded the same way, and the import of that download takes it back. There is only one try: when that retract fails or reaches no device the push stays up, the record is dropped, and the relay logs a warning.
 
 With `ack=1` as well, the resolve still cancels the repeats first.
+
+#### Health widget (`widget=<slug>`)
+
+```
+https://relay.pushward.app/uptimekuma?widget=health
+```
+
+The relay also keeps a `status` widget under that slug, with one mark per monitor, endpoint or app at the severity of its last event. Cards and notifications go out as before, and `channels` doesn't hold the widget back. Marks are listed worst first (alphabetical within a severity) and capped at the server's 20, so a check that is down never falls off the end. The widget's label counts the healthy ones ("7 of 9 OK", info counts as healthy), its severity is the worst mark's, and its subtitle names the checks that are down.
+
+| Provider | critical | warning | info | success |
+|---|---|---|---|---|
+| Uptime Kuma | DOWN | PENDING | | UP |
+| Gatus | TRIGGERED | | | RESOLVED |
+| ArgoCD | `sync-failed` | `health-degraded` | `sync-running` | `sync-succeeded`, `deployed` |
+
+Point several services at one slug and they share the widget, which is then named "Health"; fed by one service it carries that service's name. The marks need PushWard 1.34.0 on iOS or 1.8.0 on Android. Older apps draw a plain status widget: label, severity and subtitle, no marks.
+
+A check appears after its first webhook. These services post on a change, so the widget fills in over time, and Gatus posts an endpoint only when it alerts, so one that never failed isn't there. A check drops off 30 days after its last webhook. The widget has no `stale_after` on purpose: a healthy fleet sends nothing for days and would read as stale.
+
+The key needs the `widgets` scope, which integration keys don't have by default. Without it the server answers `403`; the relay logs that and carries on, the webhook still succeeds and the cards are unaffected. A widget write that fails for any other reason is logged and dropped the same way, after at most 5 seconds. A refusal like that `403` doesn't count against the key's circuit breaker; a server error does, as on every other call.
 
 ### Root route: `POST /`
 
@@ -459,6 +481,8 @@ Receives ArgoCD sync webhooks via argocd-notifications. Maps sync progress to a 
 | Slug | `argocd-<sanitized-app-name>` |
 
 **Events:** `sync-running` -> Step 1/3 Syncing, `sync-succeeded` -> Step 2/3 Rolling out, `deployed` -> Step 3/3 Deployed, `sync-failed` -> Sync Failed, `health-degraded` -> Degraded (transient warning during rollout).
+
+`?widget=<slug>` keeps a mark per app on a [health widget](#health-widget-widgetslug), even for a sync the grace period hides.
 
 **Grace period:** `sync_grace_period` (default `10s`) defers activity creation for fast syncs that complete before the window expires, suppressing no-op notifications. The timer lives in the pod that got `sync-running`. If that pod goes away, the replica that gets the next event creates the activity right away when the window ended more than 5 s ago, and otherwise keeps a timer of its own.
 
@@ -665,6 +689,8 @@ Receives Proxmox VE notification webhooks for backup, replication, fencing, pack
 
 Proxmox sends a backup notification once, when the job ends, and a replication notification only when a job fails; neither has a start event. Each one opens a card that already shows the outcome and ends it after `end_delay` plus `end_display_time` (9s with the defaults). The outcome comes from the severity (the title only when a body sends none), never the message: a backup's message carries the job log, which always says "Starting Backup of VM". One card covers a whole backup job, however many guests it backed up: it is keyed on the node and `job_id`, and a manual backup, which has no job ID, on the node alone. A title with "start" in it, which Proxmox itself never sends (a hook script might), opens a running card that an outcome for the same node and `job_id` then ends. A hook script has no job ID to send, so its start card is ended only by an outcome from a body without `job_id`.
 
+**Queue card:** with `https://relay.pushward.app/proxmox?template=queue` a backup job of 2 to 8 guests ends as one row per guest instead, read from the Details table in the message: `100 web01`, done with its size or failed with its run time, failed rows first. Title, icon and the red or green color stay. One guest, more than 8, or a message without that table keeps the steps card, and replication is unchanged. Needs PushWard 1.34.0 on iOS or 1.8.0 on Android; an older app shows a generic card reading "2 of 3" where the steps card says "Backup Failed".
+
 **Setup:** In Proxmox VE, go to **Datacenter > Notifications** and add a webhook target:
 
 - **URL:** `https://relay.pushward.app/proxmox`
@@ -782,6 +808,8 @@ Receives monitor status webhooks. Maps monitor heartbeat status to alert notific
 
 **Setup:** In Uptime Kuma, go to **Settings > Notifications > Setup Notification**. Type **Webhook**, Post URL `https://relay.pushward.app/uptimekuma`, Request Body JSON. In *Additional Headers*: `{"Authorization": "Bearer hlk_..."}`. Check *Default Enabled* to apply to all monitors.
 
+Add `?widget=<slug>` to the URL for a mark per monitor on a [health widget](#health-widget-widgetslug).
+
 ### Gatus
 
 Receives health-check alert webhooks. Maps endpoint TRIGGERED/RESOLVED states to alert notifications.
@@ -818,6 +846,8 @@ alerting:
 ```
 
 Reference `type: custom` in your endpoint alerts with `send-on-resolved: true`.
+
+Add `?widget=<slug>` to the URL for a mark per endpoint on a [health widget](#health-widget-widgetslug). Only endpoints that alerted at least once show up there.
 
 ### Backrest
 
@@ -938,6 +968,8 @@ Receives Gitea Actions webhooks and renders a run as a live build-progress Live 
 | `workflow_run` completed | Final frame (Success/Failed/Cancelled/Skipped) then two-phase end |
 
 A newer run supersedes an older one on the same repo; events for an older run, or jobs arriving after a run completed, are dropped. Runs with more than 10 step groups drop the per-step labels to stay inside the APNs payload budget.
+
+**Queue card:** `https://relay.pushward.app/gitea?template=queue` draws the run as one row per job instead of a ladder of steps. Jobs that run side by side are all active at once, and a failed one turns red (with `failure`, `cancelled` or `timed out` next to it) as soon as it fails, not when the run ends; rows are ordered by status, failed first. Above 8 jobs a row stands for a job group, matrix shards folded together, valued `2/3` for two of three finished, and above 8 groups the card stays on the steps ladder. Until the first job event it shows the steps "Queued" placeholder. Icon, links and the outcome color are the same as on the steps card, and the run's completion ends it the same way. Needs PushWard 1.34.0 on iOS or 1.8.0 on Android: older apps show a generic card with "2 of 6" and a bar instead of the labelled steps, so leave it off while anyone on the account runs an older app.
 
 **Setup:** In Gitea, go to the repo (or org) **Settings > Webhooks > Add Webhook > Gitea**. Set the URL to `https://relay.pushward.app/gitea`, set **Authorization Header** to `Bearer hlk_...`, and under **Custom Events** enable **Workflow Run** and **Workflow Job**. Requires Gitea 1.24+ for `workflow_job` and 1.25+ for `workflow_run`; 1.26+ is recommended (earlier versions do not emit run-level `in_progress`).
 

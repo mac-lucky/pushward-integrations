@@ -2,10 +2,12 @@ package proxmox
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -559,5 +561,103 @@ func TestSystemMailEmptyTitleFallback(t *testing.T) {
 	}
 	if update.Content.AccentColor != pushward.ColorOrange {
 		t.Errorf("expected orange accent for warning severity, got %s", update.Content.AccentColor)
+	}
+}
+
+func sendQueue(t *testing.T, h http.Handler, payload string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/proxmox?template=queue", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer hlk_test")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+}
+
+// With ?template=queue a job of 2-8 guests ends as one row per guest, so the
+// guest that failed is on the card.
+func TestVzdumpQueueTemplate(t *testing.T) {
+	multi := fixture(t, "vzdump_multi_guest.json")
+	var p proxmoxPayload
+	if err := json.Unmarshal([]byte(multi), &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Severity = "error"
+	p.Message = strings.Replace(p.Message, "101     db01       ok        31s        3.10 GiB ", "101     db01       err       31s                 ", 1)
+	failed, _ := json.Marshal(p)
+
+	for _, tc := range []struct {
+		name, payload, accent string
+		rows                  []pushward.QueueRow
+	}{
+		{"all ok", multi, pushward.ColorGreen, []pushward.QueueRow{
+			{Label: "100 web01", Status: pushward.QueueRowDone, Value: "32.00 GiB"},
+			{Label: "101 db01", Status: pushward.QueueRowDone, Value: "3.10 GiB"},
+			{Label: "102 media01", Status: pushward.QueueRowDone, Value: "64.00 GiB"},
+		}},
+		{"one failed", string(failed), pushward.ColorRed, []pushward.QueueRow{
+			{Label: "100 web01", Status: pushward.QueueRowDone, Value: "32.00 GiB"},
+			{Label: "101 db01", Status: pushward.QueueRowFailed, Value: "31s"},
+			{Label: "102 media01", Status: pushward.QueueRowDone, Value: "64.00 GiB"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, calls, mu := newHandler(t, testConfig())
+			sendQueue(t, h, tc.payload)
+			time.Sleep(100 * time.Millisecond)
+			recorded := testutil.GetCalls(calls, mu)
+			if len(recorded) != 4 {
+				t.Fatalf("expected create + ONGOING + phase1 + phase2 = 4 calls, got %d", len(recorded))
+			}
+			for i, c := range recorded[1:] {
+				var u pushward.UpdateRequest
+				testutil.UnmarshalBody(t, c.Body, &u)
+				q := u.Content
+				if q.Template != pushward.TemplateQueue || q.Order != pushward.QueueOrderStatus || q.AutoEnd == nil || *q.AutoEnd {
+					t.Fatalf("call %d: %s order %q auto_end %v, want a status-ordered queue without auto-end", i+2, q.Template, q.Order, q.AutoEnd)
+				}
+				if !slices.Equal(q.Rows, tc.rows) || q.AccentColor != tc.accent || q.Subtitle != "Proxmox"+text.SepDot+"pve1" {
+					t.Errorf("call %d: rows %+v accent %q subtitle %q", i+2, q.Rows, q.AccentColor, q.Subtitle)
+				}
+			}
+		})
+	}
+}
+
+// One guest, an unreadable table or a replication keeps the steps card.
+func TestVzdumpQueueTemplateFallsBack(t *testing.T) {
+	for _, file := range []string{"vzdump_success.json", "vzdump_failure.json", "backup_failure.json", "replication_failure.json"} {
+		t.Run(file, func(t *testing.T) {
+			h, calls, mu := newHandler(t, testConfig())
+			sendQueue(t, h, fixture(t, file))
+			if c := testutil.LastActivityUpdate(t, testutil.GetCalls(calls, mu)); c.Template != pushward.TemplateSteps {
+				t.Errorf("template = %s, want steps", c.Template)
+			}
+		})
+	}
+}
+
+func TestVzdumpRows(t *testing.T) {
+	var nine strings.Builder
+	nine.WriteString("VMID    Name    Status    Time    Size    Filename\n")
+	for i := range 9 {
+		fmt.Fprintf(&nine, "%-8d%-8s%-10s%-8s%-8s\n", 100+i, "vm", "ok", "1s", "1 GiB")
+	}
+	for name, msg := range map[string]string{
+		"nine guests":    nine.String(),
+		"unknown status": "VMID    Name    Status    Time    Size\n100     a       ok        1s      1 GiB\n101     b       skip      1s      1 GiB\n",
+		"no header":      "100     a       ok        1s      1 GiB\n101     b       ok        1s      1 GiB\n",
+		"missing column": "VMID    Name    Status    Time\n100     a       ok        1s\n101     b       ok        1s\n",
+	} {
+		if rows, ok := vzdumpRows(msg); ok {
+			t.Errorf("%s: got %+v, want no rows", name, rows)
+		}
+	}
+	rows, ok := vzdumpRows("VMID    Name    Status    Time    Size\n100     a       ok        1s      1 GiB\n101     b       err       4s\n\nTotal running time: 5s\n")
+	want := []pushward.QueueRow{{Label: "100 a", Status: pushward.QueueRowDone, Value: "1 GiB"}, {Label: "101 b", Status: pushward.QueueRowFailed, Value: "4s"}}
+	if !ok || !slices.Equal(rows, want) {
+		t.Errorf("rows = %+v, %v, want %+v", rows, ok, want)
 	}
 }

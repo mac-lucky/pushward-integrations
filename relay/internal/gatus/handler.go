@@ -12,6 +12,7 @@ import (
 	"github.com/mac-lucky/pushward-integrations/relay/internal/auth"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/client"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/config"
+	"github.com/mac-lucky/pushward-integrations/relay/internal/healthwidget"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/humautil"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/lifecycle"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/metrics"
@@ -73,6 +74,13 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 	pwClient := h.clients.Get(userKey)
 	payload := &input.Body
 
+	if sev, ok := widgetSeverity[payload.Status]; ok {
+		slug, _ := h.slugAndKey(payload)
+		defer healthwidget.Update(ctx, h.store, h.clients, userKey, log, healthwidget.Check{
+			Source: "Gatus", ID: slug, Label: payload.EndpointName, Severity: sev,
+		})
+	}
+
 	var err error
 	switch payload.Status {
 	case "TRIGGERED":
@@ -88,6 +96,11 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 	}
 	return humautil.NewOK(), nil
 }
+
+// widgetSeverity is an alert status's mark on the ?widget health widget.
+// Gatus posts an endpoint only once it alerts, so the widget counts the
+// endpoints that alerted at least once, not every endpoint.
+var widgetSeverity = map[string]string{"TRIGGERED": pushward.SeverityCritical, "RESOLVED": pushward.SeveritySuccess}
 
 func (h *Handler) slugAndKey(p *gatusPayload) (string, string) {
 	identifier := p.EndpointName

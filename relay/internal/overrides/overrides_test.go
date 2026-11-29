@@ -3,6 +3,7 @@ package overrides
 import (
 	"context"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -107,12 +108,34 @@ func TestParseInvalid(t *testing.T) {
 		"ack=1&level=0",
 		"retract=",
 		"retract=yes",
+		"template=",
+		"template=steps",
+		"template=Queue",
+		"widget=",
+		"widget=-health",
+		"widget=my%20health",
+		"widget=a/b",
+		"widget=" + strings.Repeat("w", 129),
 	} {
 		t.Run(q, func(t *testing.T) {
 			if _, err := Parse(mustQuery(t, q)); err == nil {
 				t.Errorf("Parse(%q) = nil error, want error", q)
 			}
 		})
+	}
+}
+
+func TestParseTemplateAndWidget(t *testing.T) {
+	o, err := Parse(mustQuery(t, "template=%20queue&widget=home_Health-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Template() != TemplateQueue || o.Widget() != "home_Health-2" {
+		t.Errorf("Template, Widget = %q, %q", o.Template(), o.Widget())
+	}
+	var none *Overrides
+	if none.Template() != "" || none.Widget() != "" || FromContext(context.Background()).Widget() != "" {
+		t.Error("absent params should read as empty")
 	}
 }
 
