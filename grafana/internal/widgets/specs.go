@@ -11,9 +11,10 @@ import (
 )
 
 // BuildSpecs converts the grafana config into shared widget specs, attaching
-// the appropriate Prometheus source (scalar, multi-series, or stat_list) for
-// each widget. Returns an error if a stat_list source fails to compile (bad
-// value template) or if a template reaches here with no source to drive it.
+// the appropriate Prometheus source (scalar, multi-series, stat_list or
+// checks) for each widget. Returns an error if a stat_list or checks source
+// fails to compile (bad template) or if a template reaches here with no source
+// to drive it.
 func BuildSpecs(cfgs []config.WidgetConfig, mc *metrics.Client) ([]sharedwidgets.Spec, error) {
 	specs := make([]sharedwidgets.Spec, 0, len(cfgs))
 	for _, w := range cfgs {
@@ -55,6 +56,12 @@ func BuildSpecs(cfgs []config.WidgetConfig, mc *metrics.Client) ([]sharedwidgets
 			if slices.Contains(mask, false) {
 				spec.StatChangeMask = mask
 			}
+		case w.Checks != nil:
+			src, err := NewChecksSource(mc, *w.Checks)
+			if err != nil {
+				return nil, fmt.Errorf("widget %q: %w", w.Slug, err)
+			}
+			spec.ChecksSource = src
 		case w.Template == string(pushward.WidgetTemplateTrend):
 			spec.Source = NewTrendSource(mc, w.Query, w.Interval)
 		case w.Template == string(pushward.WidgetTemplateCountdown):

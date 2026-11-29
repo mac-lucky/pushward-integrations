@@ -63,7 +63,40 @@ type WidgetConfig struct {
 	// integration owns rounding / currency / units).
 	StatRows []StatRowConfig `yaml:"stat_rows" json:"stat_rows"`
 
+	// Checks drives a status widget's row of marks from one query, in place
+	// of `query`; status only.
+	Checks *ChecksConfig `yaml:"checks" json:"checks,omitempty"`
+
 	Content WidgetContentConfig `yaml:"content" json:"content"`
+}
+
+// ChecksConfig turns each series of Query into one check of a status widget.
+// LabelTemplate names it from the series labels (e.g. "{{.instance}}"), cut
+// to 32 characters; without it, or when it renders empty, the series key is
+// the name. A reading below a *_below or above a *_above threshold is
+// critical, then warning; anything else is success.
+type ChecksConfig struct {
+	Query         string   `yaml:"query" json:"query"`
+	LabelTemplate string   `yaml:"label_template" json:"label_template"`
+	CriticalBelow *float64 `yaml:"critical_below" json:"critical_below,omitempty"`
+	CriticalAbove *float64 `yaml:"critical_above" json:"critical_above,omitempty"`
+	WarningBelow  *float64 `yaml:"warning_below" json:"warning_below,omitempty"`
+	WarningAbove  *float64 `yaml:"warning_above" json:"warning_above,omitempty"`
+}
+
+// Severity maps one reading onto a check's severity.
+func (c ChecksConfig) Severity(v float64) string {
+	outside := func(below, above *float64) bool {
+		return (below != nil && v < *below) || (above != nil && v > *above)
+	}
+	switch {
+	case outside(c.CriticalBelow, c.CriticalAbove):
+		return pushward.SeverityCritical
+	case outside(c.WarningBelow, c.WarningAbove):
+		return pushward.SeverityWarning
+	default:
+		return pushward.SeveritySuccess
+	}
 }
 
 // StatRowConfig is one row of a stat_list widget. ValueTemplate is required
@@ -147,6 +180,10 @@ type WidgetContentConfig struct {
 	BackgroundColor string   `yaml:"background_color" json:"background_color"`
 	TextColor       string   `yaml:"text_color" json:"text_color"`
 
+	// Segments cuts a progress bar, or a gauge ring in place of its four
+	// quarters, into 2-10 equal parts; progress and gauge only.
+	Segments *int `yaml:"segments" json:"segments,omitempty"`
+
 	// StartDate and EndDate are RFC 3339 timestamps driving the countdown
 	// template (end_date required) and self-advancing progress bars.
 	// ExpiredText replaces the counter once EndDate passes; without it the
@@ -196,6 +233,7 @@ func (w WidgetContentConfig) ToWidgetContent() pushward.WidgetContent {
 		AccentColor:     w.AccentColor,
 		BackgroundColor: w.BackgroundColor,
 		TextColor:       w.TextColor,
+		Segments:        w.Segments,
 
 		StartDate:     w.startDate,
 		EndDate:       w.endDate,
@@ -357,6 +395,12 @@ func validateWidgets(widgets []WidgetConfig) error {
 		if len(w.StatRows) > 0 {
 			modes++
 		}
+		if w.Checks != nil {
+			if err := validateChecks(i, w, modes); err != nil {
+				return err
+			}
+			modes++
+		}
 		switch w.Template {
 		case "stat_list":
 			if len(w.StatRows) == 0 {
@@ -386,7 +430,7 @@ func validateWidgets(widgets []WidgetConfig) error {
 			}
 		default:
 			if modes != 1 || len(w.StatRows) > 0 {
-				return fmt.Errorf("widgets[%d] %q: exactly one of `query` or `query_all` must be set (stat_rows is only valid with template stat_list)", i, w.Slug)
+				return fmt.Errorf("widgets[%d] %q: exactly one of `query` or `query_all` must be set, or `checks` on a status widget (stat_rows is only valid with template stat_list)", i, w.Slug)
 			}
 			if w.QueryAll != "" && w.SlugTemplate == "" {
 				return fmt.Errorf("widgets[%d] %q: `slug_template` is required when `query_all` is set", i, w.Slug)
@@ -419,6 +463,34 @@ func validateWidgets(widgets []WidgetConfig) error {
 		if err := w.validateContent(i); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// validateChecks refuses a checks block anywhere but on a status widget, next
+// to another source (modes counts query, query_all and stat_rows), without a
+// query or a threshold, or next to the widget's label_template, which checks
+// replace with their summary. Without stale_after the marks stay as they were
+// once the series are gone, so that is worth a warning.
+func validateChecks(idx int, w *WidgetConfig, modes int) error {
+	c := w.Checks
+	fail := func(format string, a ...any) error {
+		return fmt.Errorf("widgets[%d] %q: "+format, append([]any{idx, w.Slug}, a...)...)
+	}
+	switch {
+	case w.Template != string(pushward.WidgetTemplateStatus):
+		return fail("checks is only available for template %q, not %q", pushward.WidgetTemplateStatus, w.Template)
+	case modes != 0:
+		return fail("checks replaces `query`, `query_all` and `stat_rows`; drop them")
+	case c.Query == "":
+		return fail("checks.query is required")
+	case c.CriticalBelow == nil && c.CriticalAbove == nil && c.WarningBelow == nil && c.WarningAbove == nil:
+		return fail("checks needs at least one of critical_below, critical_above, warning_below, warning_above")
+	case w.LabelTemplate != "":
+		return fail("with checks the widget's label is their summary; name the checks with checks.label_template")
+	}
+	if w.StaleAfter == nil {
+		slog.Warn("checks widget without stale_after keeps its last marks when the series stop", "widget", w.Slug)
 	}
 	return nil
 }

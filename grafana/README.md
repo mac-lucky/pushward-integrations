@@ -154,7 +154,7 @@ Widgets are **independent of alerts**. Each entry in the `widgets:` list (or `PU
 | Template | Query field | Notes |
 |---|---|---|
 | `value` | `query` | Scalar number. |
-| `status` | `query` | Scalar; renders as a status chip. |
+| `status` | `query`, or `checks` | Scalar; renders as a status chip. With a `checks` block instead, one mark per series (see below). |
 | `progress` | `query` | Scalar; requires `content.min_value` + `content.max_value`. |
 | `gauge` | `query` | Scalar; requires `content.min_value` + `content.max_value`. |
 | `stat_list` | per-row `query` | 1-6 `stat_rows`, each with its own `query` + `value_template`. |
@@ -168,6 +168,10 @@ Multi-series fan-out: set `query_all` instead of `query` plus a required `slug_t
 Server-mirrored validation runs at config load: `interval` defaults to `60s` and must be `>= 5s`; `update_mode` is `on_change` (default) or `always`; slug must match `^[a-z0-9_-]{1,128}$`; `stat_list` allows at most 6 rows, with row label <= 32 chars and row unit <= 16 chars. The per-user widget cap on the server is 50.
 
 `stale_after` (60-604800 seconds) is how long iOS waits before dimming a widget as out of date. Setting it also arms a heartbeat that re-sends the stored content every `max(30s, stale_after/2)`; the server records an unchanged re-send as a touch rather than a push, so a flat metric costs no notifications and the widget still looks alive. It must be at least three times the poll interval, because the heartbeat rides the poll ticker.
+
+`content.segments` (2-10) cuts a `progress` bar, or a `gauge` ring in place of its four quarters, into that many equal parts: one per disk of a four-disk array, say. On any other template, or outside 2-10, it fails at config load. The cut needs PushWard 1.34.0 on iOS or 1.8.0 on Android; older apps draw the plain bar or the four quarters.
+
+A `status` widget can take a `checks` block in place of `query`. Every series of `checks.query` becomes one mark, named by `checks.label_template` (`{{.instance}}`, cut to 32 characters) or by the series key without one. A reading below `critical_below` or above `critical_above` is critical, then the same with `warning_below` / `warning_above`, and anything else is success; at least one of the four is required. Marks are sorted by name and a widget draws 20: more series are logged and their marks dropped, though they still count in the label (`7 of 8 OK`, info counts as OK) and the severity (the worst mark's) the widget gets with them. So `up{job="node"}` puts 20 hosts on one widget where `query_all` would use 20 of the 50. The block replaces `query`, `query_all`, `stat_rows` and the widget's own `label_template`. Set `stale_after` with it: when the series stop the marks stay as they were, and the bridge warns at startup without one. The marks need PushWard 1.34.0 on iOS or 1.8.0 on Android; older apps draw the status chip from that label and severity.
 
 `content.subtitle_timer` renders the subtitle as a live timer on any template, and `stat_rows[].timer` does the same for one stat_list row's trailing text. Both take `date` (RFC 3339, required) and `style` (`timer`, the default, or `relative`); the static `subtitle` / `value_template` stays as the fallback for clients that do not render a timer.
 
@@ -201,6 +205,26 @@ widgets:
       unit: "%"
       min_value: 0
       max_value: 100
+
+  # Progress in four parts, one per disk
+  - slug: "array-disks"
+    name: "Array"
+    template: "progress"
+    query: 'count(node_md_disks{state="active"})'
+    content:
+      min_value: 0
+      max_value: 4
+      segments: 4
+
+  # One mark per node exporter target
+  - slug: "nodes"
+    name: "Nodes"
+    template: "status"
+    stale_after: 300
+    checks:
+      query: 'up{job="node"}'
+      label_template: "{{.instance}}"
+      critical_below: 1
 
   # Multi-series fan-out: one widget per instance
   - slug: "node-mem-base"

@@ -187,6 +187,29 @@ timeline:
 #       expired_text: "Expired"            # replaces the counter once it passes
 #       icon: "lock.shield"
 #
+#   # status with checks: one mark per series of one query (at most 20 drawn),
+#   # critical or warning by the thresholds, success otherwise. Replaces query.
+#   # The marks need PushWard 1.34.0 on iOS or 1.8.0 on Android.
+#   - slug: "nodes"
+#     name: "Nodes"
+#     template: "status"
+#     stale_after: 300            # recommended: series that stop keep their marks
+#     checks:
+#       query: 'up{job="node"}'
+#       label_template: "{{.instance}}"   # cut to 32; the series key without it
+#       critical_below: 1
+#       # critical_above, warning_below, warning_above work the same way
+#
+#   # progress and gauge take segments: 2-10 equal parts (gauge: in place of
+#   # its four quarters).
+#   - slug: "array-disks"
+#     template: "progress"
+#     query: 'count(node_md_disks{state="active"})'
+#     content:
+#       min_value: 0
+#       max_value: 4
+#       segments: 4
+#
 # stale_after arms a heartbeat that re-sends the stored content every
 # max(30s, stale_after/2). The server records an unchanged re-send as a touch
 # rather than a push, so a metric that sits flat for hours costs no
