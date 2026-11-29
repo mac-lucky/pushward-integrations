@@ -110,6 +110,7 @@ func TestParseInvalid(t *testing.T) {
 		"retract=yes",
 		"template=",
 		"template=steps",
+		"template=code", // no route may draw a code card from a webhook
 		"template=Queue",
 		"widget=",
 		"widget=-health",

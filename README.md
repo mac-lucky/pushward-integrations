@@ -62,12 +62,12 @@ The relay registers 22 provider routes across 16 provider modules (`starr` serve
 | Changedetection.io | `POST /changedetection` | Page-change alert (fire-and-forget) |
 | Unmanic | `POST /unmanic` | Transcode task completion/failure (Apprise `json://`) |
 | Bazarr | `POST /bazarr` | Subtitle downloaded/upgraded - sends a **push notification**, not a Live Activity (HTTP Basic auth) |
-| Proxmox VE | `POST /proxmox` | Backup, replication, fencing, package-update events |
+| Proxmox VE | `POST /proxmox` | Backup, replication, fencing, package-update events; `?template=queue` lists a backup job's guests |
 | Overseerr / Jellyseerr / Seerr | `POST /overseerr` | Media request lifecycle (pending -> approved -> available), plus issue events as notifications |
 | Uptime Kuma | `POST /uptimekuma` | Monitor up/down/maintenance changes (alert) |
 | Gatus | `POST /gatus` | Endpoint health status changes (alert) |
 | Backrest | `POST /backrest` | Backup/prune/check/forget operations |
-| Gitea | `POST /gitea` | Gitea Actions workflow-run build progress (steps) |
+| Gitea | `POST /gitea` | Gitea Actions workflow-run build progress (steps, or one row per job with `?template=queue`) |
 | Forgejo | `POST /forgejo` | Forgejo Actions run result (generic) - for live per-job progress use the [forgejo](./forgejo/) poller bridge instead |
 | Komodo | `POST /komodo` | Resolvable conditions (server + swarm health) as Live Activities, other alerts as push notifications (HTTP Basic auth via URL userinfo) |
 | TrueNAS | `POST /truenas/v2/alerts`, `DELETE /truenas/v2/alerts/{id}` | OpsGenie-compatible alert open/clear (GenieKey auth); the same pair under `/truenas/ack` repeats each alert until acknowledged, and under `/truenas/retract` a cleared alert is taken back off the devices |
@@ -78,7 +78,7 @@ Auth styles differ by what each service's webhook UI allows: most providers acce
 ## Prerequisites
 
 - A reachable **PushWard server** - the public base is `https://api.pushward.app`.
-- A **PushWard integration key** (`hlk_` prefix), created in the PushWard app under Settings -> Integration Keys. Publishing widgets (the `grafana` bridge) needs a key with the `widgets` scope.
+- A **PushWard integration key** (`hlk_` prefix), created in the PushWard app under Settings -> Integration Keys. Publishing widgets (the `grafana` bridge, or the relay's `?widget=` health widget) needs a key with the `widgets` scope.
 - The **PushWard app** installed and subscribed to the activity/widget slugs the bridge produces.
 - The **backend each bridge talks to**: a GitHub token (github), a Forgejo instance URL + API token (forgejo), a Backrest instance (backrest), a SABnzbd instance (sabnzbd), a Bambu Lab printer on the LAN (bambulab), a Prometheus/VictoriaMetrics endpoint (grafana), or PostgreSQL plus the external services' webhooks (relay).
 
