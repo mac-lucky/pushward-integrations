@@ -30,15 +30,13 @@ func TestWidgetParamFeedsHealthWidget(t *testing.T) {
 			t.Fatalf("%s: expected 200, got %d", f, w.Code)
 		}
 	}
-	widgets := testutil.CallsTo(testutil.GetCalls(calls, mu), http.MethodPost, "/widgets")
-	if len(widgets) != 2 {
-		t.Fatalf("widget posts = %d, want one per event", len(widgets))
+	if n := len(testutil.CallsTo(testutil.GetCalls(calls, mu), http.MethodPatch, "/widgets/health")); n != 2 {
+		t.Fatalf("widget patches = %d, want one per event", n)
 	}
-	var req pushward.CreateWidgetRequest
-	testutil.UnmarshalBody(t, widgets[1].Body, &req)
+	w := testutil.StoredWidget(t, srv, "health")
 	want := []pushward.WidgetCheck{{Label: "My Website", Severity: pushward.SeverityCritical}, {Label: "API Server", Severity: pushward.SeverityWarning}}
-	if req.Slug != "health" || req.Name != "Uptime Kuma" || !slices.Equal(req.Content.Checks, want) {
-		t.Errorf("widget = %q %q %+v, want health, Uptime Kuma, %+v", req.Slug, req.Name, req.Content.Checks, want)
+	if w.Name != "Uptime Kuma" || !slices.Equal(w.Content.Checks, want) {
+		t.Errorf("widget = %q %+v, want Uptime Kuma, %+v", w.Name, w.Content.Checks, want)
 	}
 	if n := testutil.CountPath(testutil.GetCalls(calls, mu), "/activities"); n == 0 {
 		t.Error("the alert card went missing")
@@ -54,7 +52,7 @@ func TestWidgetForbiddenDoesNotFailTheWebhook(t *testing.T) {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
 	}
 	got := testutil.GetCalls(calls, mu)
-	if testutil.CountPath(got, "/widgets") != 1 || testutil.CountPath(got, "/notifications") != 1 {
+	if testutil.CountPath(got, "/widgets/health") != 1 || testutil.CountPath(got, "/notifications") != 1 {
 		t.Errorf("calls = %+v, want the widget try and the DOWN notification", got)
 	}
 }

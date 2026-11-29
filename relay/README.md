@@ -363,11 +363,13 @@ The relay also keeps a `status` widget under that slug, with one mark per monito
 | Gatus | TRIGGERED | | | RESOLVED |
 | ArgoCD | `sync-failed` | `health-degraded` | `sync-running` | `sync-succeeded`, `deployed` |
 
-Point several services at one slug and they share the widget, which is then named "Health"; fed by one service it carries that service's name. The marks need PushWard 1.34.0 on iOS or 1.8.0 on Android. Older apps draw a plain status widget: label, severity and subtitle, no marks.
+Point several services at one slug and they share the widget, which is then named "Health"; fed by one service it carries that service's name. Two Uptime Kuma instances need a slug each: monitor ids repeat across instances, so monitor 1 of one would overwrite monitor 1 of the other. The marks need PushWard 1.34.0 on iOS or 1.8.0 on Android. Older apps draw a plain status widget: label, severity and subtitle, no marks.
 
-A check appears after its first webhook. These services post on a change, so the widget fills in over time, and Gatus posts an endpoint only when it alerts, so one that never failed isn't there. A check drops off 30 days after its last webhook. The widget has no `stale_after` on purpose: a healthy fleet sends nothing for days and would read as stale.
+A check appears after its first webhook. These services post on a change, so the widget fills in over time, and Gatus posts an endpoint only when it alerts, so one that never failed isn't there. A check drops off 30 days after its last webhook, and one widget keeps at most 100; past that the healthy one heard from longest ago goes. The widget has no `stale_after` on purpose: a healthy fleet sends nothing for days and would read as stale.
 
-The key needs the `widgets` scope, which integration keys don't have by default. Without it the server answers `403`; the relay logs that and carries on, the webhook still succeeds and the cards are unaffected. A widget write that fails for any other reason is logged and dropped the same way, after at most 5 seconds. A refusal like that `403` doesn't count against the key's circuit breaker; a server error does, as on every other call.
+A monitor deleted while it was down (or an endpoint renamed while it alerted) never sends the event that clears its mark. Delete the widget in the app to start over: the next webhook creates it again with that check and any others heard in the minute before it, and the rest come back with their next event.
+
+The key needs the `widgets` scope, which integration keys don't have by default. Without it the server answers `403`; the relay logs that and carries on, the webhook still succeeds and the cards are unaffected. A widget write that fails for any other reason is logged and dropped the same way, after at most 5 seconds. Neither counts against the key's circuit breaker: a refusal is a `4xx`, and a server error is retried until those 5 seconds run out, which the breaker doesn't count as a fault.
 
 ### Root route: `POST /`
 

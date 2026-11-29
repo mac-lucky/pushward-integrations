@@ -34,16 +34,14 @@ func TestWidgetParamFeedsHealthWidget(t *testing.T) {
 	if n := testutil.CountPath(got, "/activities"); n != 0 {
 		t.Errorf("activity calls = %d under channels=notification, want 0", n)
 	}
-	widgets := testutil.CallsTo(got, http.MethodPost, "/widgets")
-	if len(widgets) != 2 {
-		t.Fatalf("widget posts = %d, want 2", len(widgets))
+	if n := len(testutil.CallsTo(got, http.MethodPatch, "/widgets/deploys")); n != 2 {
+		t.Fatalf("widget patches = %d, want 2", n)
 	}
-	var req pushward.CreateWidgetRequest
-	testutil.UnmarshalBody(t, widgets[1].Body, &req)
-	c := req.Content
-	if req.Name != "ArgoCD" || len(c.Checks) != 2 || c.Checks[0] != (pushward.WidgetCheck{Label: "my-app", Severity: pushward.SeverityCritical}) ||
+	w := testutil.StoredWidget(t, srv, "deploys")
+	c := w.Content
+	if w.Name != "ArgoCD" || len(c.Checks) != 2 || c.Checks[0] != (pushward.WidgetCheck{Label: "my-app", Severity: pushward.SeverityCritical}) ||
 		c.Checks[1] != (pushward.WidgetCheck{Label: "pushward-server", Severity: pushward.SeverityInfo}) {
-		t.Errorf("widget = %q %+v", req.Name, c.Checks)
+		t.Errorf("widget = %q %+v", w.Name, c.Checks)
 	}
 	if c.Severity != pushward.SeverityCritical || c.Label != "1 of 2 OK" || c.Subtitle != "my-app" {
 		t.Errorf("severity, label, subtitle = %q, %q, %q", c.Severity, c.Label, c.Subtitle)
