@@ -398,6 +398,28 @@ type QueueRow struct {
 	Value    string         `json:"value,omitempty"`
 }
 
+// Queue rows and widget checks: the server's bounds.
+const (
+	MaxQueueRows            = 8
+	MaxQueueRowLabelRunes   = 40
+	MaxQueueRowValueRunes   = 16
+	MaxWidgetChecks         = 20
+	MaxWidgetCheckLabelRune = 32
+)
+
+// ClampQueueRows cuts each row's label and value to the wire bounds, the way
+// ClampStepShape does for the steps trio. It never drops a row: which rows fit
+// under MaxQueueRows is the caller's call.
+func ClampQueueRows(rows []QueueRow) []QueueRow {
+	out := make([]QueueRow, len(rows))
+	for i, r := range rows {
+		r.Label = text.TruncateHard(r.Label, MaxQueueRowLabelRunes)
+		r.Value = text.TruncateHard(r.Value, MaxQueueRowValueRunes)
+		out[i] = r
+	}
+	return out
+}
+
 // Content is the superset of all content fields used across integrations.
 // Unused fields use omitempty and won't appear in JSON.
 type Content struct {

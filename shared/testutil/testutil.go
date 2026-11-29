@@ -402,6 +402,9 @@ type MockOptions struct {
 	// RetractDevices is the devices count a retract answers; nil answers 1,
 	// a retract that reached a device.
 	RetractDevices *int
+	// WidgetStatus answers every POST /widgets that validates, like
+	// ActivityStatus; 403 is what a key without the widgets scope gets.
+	WidgetStatus int
 }
 
 // MockPushWardServer starts an httptest server that records all requests and
@@ -901,6 +904,24 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 			devices = *opts.RetractDevices
 		}
 		respondJSON(w, http.StatusAccepted, map[string]int{"devices": devices})
+	})
+
+	mux.HandleFunc("POST /widgets", func(w http.ResponseWriter, r *http.Request) {
+		body := recordCall(&calls, &mu, r)
+		var req widgetRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			respondError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			return
+		}
+		if err := validateWidget(&req); err != nil {
+			respondError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		if opts.WidgetStatus >= 400 {
+			respondError(w, opts.WidgetStatus, "widget rejected")
+			return
+		}
+		respondJSON(w, http.StatusCreated, req)
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -2275,4 +2296,72 @@ func RequireValueMap(t testing.TB, v any) map[string]float64 {
 		t.Fatalf("expected map[string]float64, got %T", v)
 	}
 	return m
+}
+
+// widgetRequest is the part of a POST /widgets body the mock checks.
+type widgetRequest struct {
+	Slug    string `json:"slug"`
+	Name    string `json:"name"`
+	Content struct {
+		Template string `json:"template"`
+		Label    string `json:"label,omitempty"`
+		Subtitle string `json:"subtitle,omitempty"`
+		Severity string `json:"severity,omitempty"`
+		Segments *int   `json:"segments,omitempty"`
+		Checks   []struct {
+			Label    string `json:"label"`
+			Severity string `json:"severity"`
+		} `json:"checks,omitempty"`
+	} `json:"content"`
+}
+
+var (
+	validWidgetTemplates = map[string]bool{
+		"value": true, "progress": true, "status": true, "gauge": true, "stat_list": true, "trend": true,
+		"countdown": true, "battery": true, "schedule": true, "flow": true, "heatmap": true,
+	}
+	validWidgetSeverities = map[string]bool{"info": true, "warning": true, "critical": true, "success": true}
+)
+
+// validateWidget re-implements the server's create rules for the fields the
+// bridges send: slug, name, template, label, subtitle and severity, the 2-10
+// segments of progress and gauge, and the 1-20 checks of status with a label
+// of 1-32 runes that is not blank and a severity, case as written.
+func validateWidget(req *widgetRequest) error {
+	c := &req.Content
+	switch {
+	case !slugPattern.MatchString(req.Slug):
+		return fmt.Errorf("slug must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")
+	case req.Name == "" || utf8.RuneCountInString(req.Name) > 256:
+		return fmt.Errorf("name is required and at most 256 runes")
+	case !validWidgetTemplates[c.Template]:
+		return fmt.Errorf("content.template %q is not a widget template", c.Template)
+	case utf8.RuneCountInString(c.Label) > 256 || utf8.RuneCountInString(c.Subtitle) > 256:
+		return fmt.Errorf("content.label and content.subtitle must be at most 256 runes")
+	case c.Severity != "" && !validWidgetSeverities[c.Severity]:
+		return fmt.Errorf("content.severity must be one of info, warning, critical, success")
+	}
+	if c.Segments != nil {
+		if *c.Segments < 2 || *c.Segments > 10 {
+			return fmt.Errorf("segments must be between 2 and 10, got %d", *c.Segments)
+		}
+		if c.Template != "progress" && c.Template != "gauge" {
+			return fmt.Errorf("segments is only available for templates \"progress\" and \"gauge\", not %q", c.Template)
+		}
+	}
+	if len(c.Checks) > 0 && c.Template != "status" {
+		return fmt.Errorf("checks is only available for template \"status\", not %q", c.Template)
+	}
+	if len(c.Checks) > 20 {
+		return fmt.Errorf("checks must have at most 20 entries, got %d", len(c.Checks))
+	}
+	for i, ch := range c.Checks {
+		if strings.TrimSpace(ch.Label) == "" || utf8.RuneCountInString(ch.Label) > 32 {
+			return fmt.Errorf("checks[%d].label must not be empty or exceed 32 characters", i)
+		}
+		if !validWidgetSeverities[ch.Severity] {
+			return fmt.Errorf("checks[%d].severity must be one of info, warning, critical, success", i)
+		}
+	}
+	return nil
 }

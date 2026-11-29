@@ -43,10 +43,11 @@ var (
 	widgetSizes = []string{"small", "medium", "large", "lock_screen"}
 )
 
-// ValidateWidgetLooks checks Style, StyleBySize, Density and DensityBySize of
-// content for a widget on template t the way pushward-server does, with the
-// message its 422 carries. Any template takes any style; the density fields
-// are stat_list only. Case is ignored, as on the server.
+// ValidateWidgetLooks checks Style, StyleBySize, Density, DensityBySize and
+// Segments of content for a widget on template t the way pushward-server does,
+// with the message its 422 carries. Any template takes any style; the density
+// fields are stat_list only, segments (2-10) progress and gauge only. Case is
+// ignored, as on the server.
 func ValidateWidgetLooks(t WidgetTemplate, c WidgetContent) error {
 	if c.Style != "" {
 		if err := oneOf("style", c.Style, widgetStyles); err != nil {
@@ -72,8 +73,19 @@ func ValidateWidgetLooks(t WidgetTemplate, c WidgetContent) error {
 			return fmt.Errorf("density_by_size is only available for template %q, not %q", WidgetTemplateStatList, t)
 		}
 	}
+	if c.Segments != nil {
+		if *c.Segments < minWidgetSegments || *c.Segments > maxWidgetSegments {
+			return fmt.Errorf("segments must be between %d and %d, got %d", minWidgetSegments, maxWidgetSegments, *c.Segments)
+		}
+		if t != WidgetTemplateProgress && t != WidgetTemplateGauge {
+			return fmt.Errorf("segments is only available for templates %q and %q, not %q", WidgetTemplateProgress, WidgetTemplateGauge, t)
+		}
+	}
 	return nil
 }
+
+// The server's bounds for WidgetContent.Segments.
+const minWidgetSegments, maxWidgetSegments = 2, 10
 
 func oneOf[V ~string](field string, v V, allowed []V) error {
 	v = V(strings.ToLower(string(v)))

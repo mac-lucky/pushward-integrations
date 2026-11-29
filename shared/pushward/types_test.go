@@ -539,3 +539,38 @@ func TestTarget_OmittedWhenNil(t *testing.T) {
 		t.Errorf("schedule with target: %s", raw)
 	}
 }
+
+func TestClampQueueRows(t *testing.T) {
+	in := []QueueRow{
+		{Label: strings.Repeat("a", 41), Value: strings.Repeat("v", 17), Status: QueueRowFailed},
+		{Label: "short", Value: "1 GB"},
+	}
+	got := ClampQueueRows(in)
+	if utf8.RuneCountInString(got[0].Label) != MaxQueueRowLabelRunes || utf8.RuneCountInString(got[0].Value) != MaxQueueRowValueRunes {
+		t.Errorf("row 0 = %+v, want label and value cut to %d and %d", got[0], MaxQueueRowLabelRunes, MaxQueueRowValueRunes)
+	}
+	if got[0].Status != QueueRowFailed || got[1] != in[1] {
+		t.Errorf("got %+v, want status and the short row kept", got)
+	}
+	if len(in[0].Label) != 41 {
+		t.Error("ClampQueueRows changed its input")
+	}
+}
+
+func TestSummarizeChecks(t *testing.T) {
+	cases := []struct {
+		checks        []WidgetCheck
+		severity, lbl string
+	}{
+		{nil, "", ""},
+		{[]WidgetCheck{{"a", SeveritySuccess}, {"b", SeverityInfo}}, SeverityInfo, "2 of 2 OK"},
+		{[]WidgetCheck{{"a", SeveritySuccess}, {"b", SeverityWarning}, {"c", SeverityCritical}}, SeverityCritical, "1 of 3 OK"},
+		{[]WidgetCheck{{"a", SeverityWarning}, {"b", SeveritySuccess}}, SeverityWarning, "1 of 2 OK"},
+	}
+	for _, c := range cases {
+		sev, lbl := SummarizeChecks(c.checks)
+		if sev != c.severity || lbl != c.lbl {
+			t.Errorf("SummarizeChecks(%v) = %q, %q, want %q, %q", c.checks, sev, lbl, c.severity, c.lbl)
+		}
+	}
+}

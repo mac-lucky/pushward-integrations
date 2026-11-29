@@ -1,4 +1,5 @@
-// Package ci renders a CI forge's job list into the PushWard steps ladder.
+// Package ci renders a CI forge's job list into the PushWard steps ladder, or
+// into queue-template rows (QueueRows).
 //
 // Three callers feed it: the github and forgejo pollers, and the relay's
 // gitea/forgejo webhook handler. Each converts its own wire shape into []Job and
@@ -10,6 +11,7 @@
 package ci
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -208,6 +210,87 @@ func ComputeSteps(jobs []Job, opts ...StepsOption) StepInfo {
 		AllCompleted:         allCompleted,
 		AnyFailed:            anyFailed,
 		Progress:             progress,
+	}
+}
+
+// QueueRows maps jobs onto queue-template rows: one per job in the order
+// given, or above pushward.MaxQueueRows jobs one per BaseJobName group, valued
+// "<finished>/<all>". ok is false when there are no jobs or even the groups do
+// not fit, and the caller keeps the steps ladder. Rows come clamped to the
+// wire bounds.
+func QueueRows(jobs []Job) (rows []pushward.QueueRow, ok bool) {
+	if len(jobs) == 0 {
+		return nil, false
+	}
+	if len(jobs) <= pushward.MaxQueueRows {
+		for _, j := range jobs {
+			row := pushward.QueueRow{Label: j.Name, Status: jobRowStatus(j)}
+			if j.Status == StatusCompleted && j.Conclusion != ConclusionSuccess {
+				row.Value = strings.ReplaceAll(j.Conclusion, "_", " ")
+			}
+			rows = append(rows, row)
+		}
+		return pushward.ClampQueueRows(rows), true
+	}
+
+	type group struct {
+		name                  string
+		all, finished, done   int
+		anyFailed, anyRunning bool
+	}
+	var groups []*group
+	byName := make(map[string]*group)
+	for _, j := range jobs {
+		base := BaseJobName(j.Name)
+		g := byName[base]
+		if g == nil {
+			if len(groups) == pushward.MaxQueueRows {
+				return nil, false
+			}
+			g = &group{name: base}
+			byName[base] = g
+			groups = append(groups, g)
+		}
+		g.all++
+		if j.Status == StatusCompleted {
+			g.finished++
+		}
+		switch jobRowStatus(j) {
+		case pushward.QueueRowFailed:
+			g.anyFailed = true
+		case pushward.QueueRowActive:
+			g.anyRunning = true
+		case pushward.QueueRowDone:
+			g.done++
+		}
+	}
+	for _, g := range groups {
+		status := pushward.QueueRowPending
+		switch {
+		case g.anyFailed:
+			status = pushward.QueueRowFailed
+		case g.anyRunning:
+			status = pushward.QueueRowActive
+		case g.done == g.all:
+			status = pushward.QueueRowDone
+		}
+		rows = append(rows, pushward.QueueRow{Label: g.name, Status: status, Value: fmt.Sprintf("%d/%d", g.finished, g.all)})
+	}
+	return pushward.ClampQueueRows(rows), true
+}
+
+// jobRowStatus is a job's queue row status. Like ComputeSteps, any status
+// other than in progress or completed is still waiting.
+func jobRowStatus(j Job) pushward.QueueRowStatus {
+	switch {
+	case j.Status == StatusInProgress:
+		return pushward.QueueRowActive
+	case j.Status != StatusCompleted:
+		return pushward.QueueRowPending
+	case JobFailed(j.Conclusion):
+		return pushward.QueueRowFailed
+	default:
+		return pushward.QueueRowDone
 	}
 }
 

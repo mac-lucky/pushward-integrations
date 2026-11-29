@@ -102,6 +102,11 @@ func TestValidateWidgetLooks(t *testing.T) {
 		{"density_by_size unknown value", WidgetTemplateStatList, WidgetContent{DensityBySize: map[string]string{"lock_screen": "tight"}}, `density_by_size.lock_screen must be one of auto, compact, comfortable, got "tight"`},
 		{"density on value", WidgetTemplateValue, WidgetContent{Density: WidgetDensityCompact}, `density is only available for template "stat_list", not "value"`},
 		{"density_by_size on gauge", WidgetTemplateGauge, WidgetContent{DensityBySize: map[string]string{"small": "compact"}}, `density_by_size is only available for template "stat_list", not "gauge"`},
+		{"segments on progress", WidgetTemplateProgress, WidgetContent{Segments: IntPtr(2)}, ""},
+		{"segments on gauge", WidgetTemplateGauge, WidgetContent{Segments: IntPtr(10)}, ""},
+		{"segments below 2", WidgetTemplateProgress, WidgetContent{Segments: IntPtr(1)}, `segments must be between 2 and 10, got 1`},
+		{"segments above 10", WidgetTemplateGauge, WidgetContent{Segments: IntPtr(11)}, `segments must be between 2 and 10, got 11`},
+		{"segments on value", WidgetTemplateValue, WidgetContent{Segments: IntPtr(4)}, `segments is only available for templates "progress" and "gauge", not "value"`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

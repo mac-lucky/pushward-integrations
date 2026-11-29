@@ -3,6 +3,7 @@ package testutil_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -346,5 +347,51 @@ func TestUpdateActivity_MergesOntoTheStoredContent(t *testing.T) {
 	createActivity(t, srv.URL, "merge-app", "Merge App")
 	if got := patch(`{"state":"ongoing","content":{"value":150}}`); got != 200 {
 		t.Errorf("value on a fresh slug with no template: got %d, want 200", got)
+	}
+}
+
+func TestCreateWidget_Validation(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"status with checks", `{"slug":"health","name":"Health","content":{"template":"status","severity":"critical","checks":[{"label":"web","severity":"critical"},{"label":"db","severity":"success"}]}}`, 201},
+		{"progress with segments", `{"slug":"disks","name":"Disks","content":{"template":"progress","value":1,"segments":4}}`, 201},
+		{"checks off status", `{"slug":"h","name":"H","content":{"template":"value","checks":[{"label":"web","severity":"success"}]}}`, 422},
+		{"21 checks", `{"slug":"h","name":"H","content":{"template":"status","checks":[` + strings.TrimSuffix(strings.Repeat(`{"label":"x","severity":"success"},`, 21), ",") + `]}}`, 422},
+		{"blank check label", `{"slug":"h","name":"H","content":{"template":"status","checks":[{"label":"  ","severity":"success"}]}}`, 422},
+		{"33-rune check label", `{"slug":"h","name":"H","content":{"template":"status","checks":[{"label":"` + strings.Repeat("x", 33) + `","severity":"success"}]}}`, 422},
+		{"severity case", `{"slug":"h","name":"H","content":{"template":"status","checks":[{"label":"web","severity":"Critical"}]}}`, 422},
+		{"segments on gauge 11", `{"slug":"g","name":"G","content":{"template":"gauge","segments":11}}`, 422},
+		{"segments on status", `{"slug":"g","name":"G","content":{"template":"status","segments":4}}`, 422},
+		{"bad slug", `{"slug":"-x","name":"X","content":{"template":"status"}}`, 422},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv, calls, mu := testutil.MockPushWardServer(t)
+			resp, err := http.Post(srv.URL+"/widgets", "application/json", strings.NewReader(c.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != c.want {
+				t.Errorf("status = %d, want %d", resp.StatusCode, c.want)
+			}
+			if n := testutil.CountPath(testutil.GetCalls(calls, mu), "/widgets"); n != 1 {
+				t.Errorf("recorded %d widget calls, want 1", n)
+			}
+		})
+	}
+}
+
+func TestCreateWidget_Status(t *testing.T) {
+	srv, _, _ := testutil.MockPushWardServerWith(t, testutil.MockOptions{WidgetStatus: http.StatusForbidden})
+	err := pushward.NewClient(srv.URL, "hlk_test").CreateWidget(context.Background(), pushward.CreateWidgetRequest{
+		Slug: "health", Name: "Health", Content: pushward.WidgetContent{Template: pushward.WidgetTemplateStatus},
+	})
+	var herr *pushward.HTTPError
+	if !errors.As(err, &herr) || herr.StatusCode != http.StatusForbidden {
+		t.Fatalf("err = %v, want a 403 HTTPError", err)
 	}
 }

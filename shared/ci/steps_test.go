@@ -1,7 +1,9 @@
 package ci
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -497,5 +499,76 @@ func TestRealignStep(t *testing.T) {
 					tc.current, tc.from, tc.to, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestQueueRowsOnePerJob(t *testing.T) {
+	jobs := []Job{
+		{Name: "Lint", Status: StatusCompleted, Conclusion: ConclusionSuccess},
+		{Name: "Test (unit)", Status: StatusCompleted, Conclusion: ConclusionFailure},
+		{Name: "Test (e2e)", Status: StatusInProgress},
+		{Name: "Build", Status: "waiting"},
+		{Name: "Docs", Status: StatusCompleted, Conclusion: ConclusionSkipped},
+		{Name: "Deploy", Status: StatusCompleted, Conclusion: ConclusionTimedOut},
+	}
+	rows, ok := QueueRows(jobs)
+	if !ok {
+		t.Fatal("ok = false for 6 jobs")
+	}
+	want := []pushward.QueueRow{
+		{Label: "Lint", Status: pushward.QueueRowDone},
+		{Label: "Test (unit)", Status: pushward.QueueRowFailed, Value: "failure"},
+		{Label: "Test (e2e)", Status: pushward.QueueRowActive},
+		{Label: "Build", Status: pushward.QueueRowPending},
+		{Label: "Docs", Status: pushward.QueueRowDone, Value: "skipped"},
+		{Label: "Deploy", Status: pushward.QueueRowFailed, Value: "timed out"},
+	}
+	if !slices.Equal(rows, want) {
+		t.Errorf("rows =\n%+v\nwant\n%+v", rows, want)
+	}
+}
+
+func TestQueueRowsGroupsAboveEightJobs(t *testing.T) {
+	var jobs []Job
+	for i := range 6 {
+		jobs = append(jobs, Job{Name: fmt.Sprintf("ci / Test (shard %d)", i), Status: StatusCompleted, Conclusion: ConclusionSuccess})
+	}
+	jobs[5].Status, jobs[5].Conclusion = StatusInProgress, ""
+	jobs = append(jobs,
+		Job{Name: "Build (amd64)", Status: StatusCompleted, Conclusion: ConclusionSuccess},
+		Job{Name: "Build (arm64)", Status: StatusCompleted, Conclusion: ConclusionCancelled},
+		Job{Name: "Deploy", Status: StatusQueued},
+		Job{Name: "Lint", Status: StatusCompleted, Conclusion: ConclusionSuccess},
+	)
+	rows, ok := QueueRows(jobs)
+	if !ok {
+		t.Fatal("ok = false for 4 groups")
+	}
+	want := []pushward.QueueRow{
+		{Label: "Test", Status: pushward.QueueRowActive, Value: "5/6"},
+		{Label: "Build", Status: pushward.QueueRowFailed, Value: "2/2"},
+		{Label: "Deploy", Status: pushward.QueueRowPending, Value: "0/1"},
+		{Label: "Lint", Status: pushward.QueueRowDone, Value: "1/1"},
+	}
+	if !slices.Equal(rows, want) {
+		t.Errorf("rows =\n%+v\nwant\n%+v", rows, want)
+	}
+}
+
+func TestQueueRowsFallsBack(t *testing.T) {
+	if _, ok := QueueRows(nil); ok {
+		t.Error("ok = true with no jobs")
+	}
+	var jobs []Job
+	for i := range 9 {
+		jobs = append(jobs, Job{Name: fmt.Sprintf("job %d", i), Status: StatusQueued})
+	}
+	if _, ok := QueueRows(jobs); ok {
+		t.Error("ok = true for 9 groups")
+	}
+	long := []Job{{Name: strings.Repeat("x", 50), Status: StatusQueued}}
+	rows, _ := QueueRows(long)
+	if n := len(rows[0].Label); n != pushward.MaxQueueRowLabelRunes {
+		t.Errorf("label is %d runes, want it cut to %d", n, pushward.MaxQueueRowLabelRunes)
 	}
 }

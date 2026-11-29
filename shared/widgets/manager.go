@@ -51,6 +51,9 @@ type Spec struct {
 	Source         ValueSource
 	MultiSource    MultiValueSource
 	StatListSource StatListSource
+	// ChecksSource drives a status widget's row of marks; Template defaults
+	// to status with it, and no other template takes it.
+	ChecksSource ChecksSource
 	// MaxStatRows caps the rows accepted from StatListSource; the server
 	// rejects payloads over 6 rows, so the default is 6. Set to 0 for the
 	// default; tests can raise/lower this independently.
@@ -188,6 +191,9 @@ func exactlyOneSource(s *Spec) bool {
 	if s.StatListSource != nil {
 		n++
 	}
+	if s.ChecksSource != nil {
+		n++
+	}
 	return n == 1
 }
 
@@ -203,14 +209,20 @@ func prepare(s *Spec) error {
 		s.Name = s.Slug
 	}
 	if !exactlyOneSource(s) {
-		return errors.New("exactly one of Source, MultiSource, or StatListSource must be set")
+		return errors.New("exactly one of Source, MultiSource, StatListSource or ChecksSource must be set")
 	}
 	if s.Template == "" {
-		if s.StatListSource != nil {
+		switch {
+		case s.StatListSource != nil:
 			s.Template = pushward.WidgetTemplateStatList
-		} else {
+		case s.ChecksSource != nil:
+			s.Template = pushward.WidgetTemplateStatus
+		default:
 			s.Template = pushward.WidgetTemplateValue
 		}
+	}
+	if s.ChecksSource != nil && s.Template != pushward.WidgetTemplateStatus {
+		return fmt.Errorf("ChecksSource only valid with template status, got %q", s.Template)
 	}
 	if s.Template == pushward.WidgetTemplateStatList && s.StatListSource == nil {
 		return errors.New("template stat_list requires StatListSource")
@@ -336,6 +348,8 @@ func (m *Manager) startOne(ctx context.Context, spec *Spec) error {
 		return m.startMulti(ctx, spec)
 	case spec.StatListSource != nil:
 		return m.startStatList(ctx, spec)
+	case spec.ChecksSource != nil:
+		return m.startChecks(ctx, spec)
 	}
 	return fmt.Errorf("widget %q: no source configured", spec.Slug)
 }
@@ -572,6 +586,93 @@ func (m *Manager) runStatList(ctx context.Context, spec *Spec, logger *slog.Logg
 			lastSent = time.Now()
 		}
 	}
+}
+
+func (m *Manager) startChecks(ctx context.Context, spec *Spec) error {
+	logger := m.logger.With("widget", spec.Slug, "template", "status")
+	checks, err := pollChecks(ctx, spec, logger)
+	if err != nil {
+		// Created with whatever came back, as stat_list is; the runner retries.
+		logger.Warn("checks initial poll failed", "error", err)
+	}
+	if err := m.createWidget(ctx, spec, spec.Slug, spec.Name, checksContent(spec.Content, checks)); err != nil {
+		return err
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.runChecks(ctx, spec, logger, checks, time.Now())
+	}()
+	return nil
+}
+
+// runChecks is runStatList for checks. A tick with no checks leaves the stored
+// marks alone: an empty array is stored as absent, so sending one would only
+// look like a change, and stale_after is what shows a source gone quiet.
+func (m *Manager) runChecks(ctx context.Context, spec *Spec, logger *slog.Logger, last []pushward.WidgetCheck, lastSent time.Time) {
+	waitJitter(ctx, spec.Interval)
+	if ctx.Err() != nil {
+		return
+	}
+	ticker := time.NewTicker(spec.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			checks, err := pollChecks(ctx, spec, logger)
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					logger.Warn("checks poll failed", "error", err)
+				}
+				continue
+			}
+			if len(checks) == 0 {
+				continue
+			}
+			unchanged := spec.UpdateMode != UpdateAlways && slices.Equal(last, checks)
+			if unchanged && !heartbeatDue(spec, lastSent) {
+				continue
+			}
+			content := checksContent(spec.Content, checks)
+			if err := m.pwClient.UpdateWidget(ctx, spec.Slug, pushward.UpdateWidgetRequest{Content: &content}); err != nil {
+				if !errors.Is(err, context.Canceled) {
+					logger.Warn("widget update failed", "error", err)
+				}
+				continue
+			}
+			last, lastSent = checks, time.Now()
+		}
+	}
+}
+
+// pollChecks reads the source and keeps the server's 20 checks, logging what
+// it drops.
+func pollChecks(ctx context.Context, spec *Spec, logger *slog.Logger) ([]pushward.WidgetCheck, error) {
+	checks, err := spec.ChecksSource.Checks(ctx)
+	if err != nil {
+		if errors.Is(err, ErrNoData) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(checks) > pushward.MaxWidgetChecks {
+		logger.Warn("more checks than a widget holds, dropping the rest", "checks", len(checks), "cap", pushward.MaxWidgetChecks)
+		checks = checks[:pushward.MaxWidgetChecks]
+	}
+	return checks, nil
+}
+
+// checksContent is the static content plus the checks and, for the apps that
+// draw only those, their summary as the widget's severity and label.
+func checksContent(base pushward.WidgetContent, checks []pushward.WidgetCheck) pushward.WidgetContent {
+	out := base
+	out.Checks = checks
+	if len(checks) > 0 {
+		out.Severity, out.Label = pushward.SummarizeChecks(checks)
+	}
+	return out
 }
 
 func pollStatList(ctx context.Context, spec *Spec) ([]pushward.StatRow, error) {
