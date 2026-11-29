@@ -485,6 +485,30 @@ func TestGiteaQueueTemplate(t *testing.T) {
 	}
 }
 
+// The run's completion can beat its last job's: that job's event is dropped
+// once the run is done, so the end frame finishes the open row with the run's
+// conclusion rather than ending a green card with Deploy still running.
+func TestGiteaQueueEndFinishesOpenJobs(t *testing.T) {
+	h, calls, mu := newHandler(t)
+	const path = "/gitea?template=queue"
+	send(t, h, path, runBody("requested", "queued", "", 42))
+	send(t, h, path, jobBody("completed", "completed", "success", "Lint", 100, 42))
+	send(t, h, path, jobBody("completed", "completed", "success", "Test", 101, 42))
+	send(t, h, path, jobBody("in_progress", "in_progress", "", "Deploy", 102, 42))
+	send(t, h, path, runBody("completed", "completed", "success", 42))
+	send(t, h, path, jobBody("completed", "completed", "success", "Deploy", 102, 42))
+	time.Sleep(100 * time.Millisecond)
+	end := lastEnded(t, testutil.GetCalls(calls, mu))
+	want := []pushward.QueueRow{
+		{Label: "Lint", Status: pushward.QueueRowDone},
+		{Label: "Test", Status: pushward.QueueRowDone},
+		{Label: "Deploy", Status: pushward.QueueRowDone},
+	}
+	if end.Content.Template != pushward.TemplateQueue || !slices.Equal(end.Content.Rows, want) {
+		t.Errorf("end = %s %+v, want %+v", end.Content.Template, end.Content.Rows, want)
+	}
+}
+
 // Nine job groups do not fit a queue, so the card stays on the steps ladder.
 func TestGiteaQueueTemplateFallsBackAboveEightGroups(t *testing.T) {
 	h, calls, mu := newHandler(t)

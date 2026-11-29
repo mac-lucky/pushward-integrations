@@ -210,7 +210,7 @@ func (h *Handler) runCompleted(ctx context.Context, userKey string, log *slog.Lo
 		group = fresh
 	}
 	jobs := parseJobs(group)
-	content := queueContent(ctx, h.completedContent(p.Repository.FullName, &rec, run.Conclusion, jobs), jobs)
+	content := queueContent(ctx, h.completedContent(p.Repository.FullName, &rec, run.Conclusion, jobs), finishJobs(jobs, run.Conclusion))
 	h.ender.ScheduleEnd(userKey, slug, slug, content)
 	log.Info("gitea run completed", "slug", slug, "run_id", run.ID, "conclusion", run.Conclusion)
 	return nil
@@ -384,6 +384,21 @@ func queueContent(ctx context.Context, steps pushward.Content, jobs []jobRecord)
 		Order:        pushward.QueueOrderStatus,
 		AutoEnd:      pushward.BoolPtr(false),
 	}
+}
+
+// finishJobs gives the jobs still open when the run completed the run's
+// conclusion. Their own completed event lost the race with the run's and is
+// dropped from here on, so without this the ended queue card would keep a
+// row running, where completedContent puts the ladder on its last step.
+func finishJobs(jobs []jobRecord, conclusion string) []jobRecord {
+	out := make([]jobRecord, len(jobs))
+	for i, j := range jobs {
+		if j.Status != ci.StatusCompleted {
+			j.Status, j.Conclusion = ci.StatusCompleted, conclusion
+		}
+		out[i] = j
+	}
+	return out
 }
 
 // ---- Forgejo (action_run_* completion events) ----
