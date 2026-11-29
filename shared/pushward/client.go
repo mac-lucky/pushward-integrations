@@ -1112,6 +1112,34 @@ func (c *Client) UpdateWidget(ctx context.Context, slug string, req UpdateWidget
 		"application/merge-patch+json", req, nil)
 }
 
+// MarshalJSON writes the request with each ClearContent key as a null in the
+// content object; without ClearContent it is the plain struct encoding.
+func (r UpdateWidgetRequest) MarshalJSON() ([]byte, error) {
+	type plain UpdateWidgetRequest
+	if len(r.ClearContent) == 0 {
+		return json.Marshal(plain(r))
+	}
+	content := map[string]json.RawMessage{}
+	if r.Content != nil {
+		b, err := json.Marshal(r.Content)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(b, &content); err != nil {
+			return nil, err
+		}
+	}
+	for _, k := range r.ClearContent {
+		if _, set := content[k]; !set {
+			content[k] = json.RawMessage("null")
+		}
+	}
+	return json.Marshal(struct {
+		plain
+		Content map[string]json.RawMessage `json:"content"`
+	}{plain(r), content})
+}
+
 // DeleteWidget removes a widget via DELETE /widgets/{slug}.
 func (c *Client) DeleteWidget(ctx context.Context, slug string) error {
 	return c.doWithRetry(ctx, "widget.delete", http.MethodDelete,

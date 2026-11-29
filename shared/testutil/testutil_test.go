@@ -395,3 +395,35 @@ func TestCreateWidget_Status(t *testing.T) {
 		t.Fatalf("err = %v, want a 403 HTTPError", err)
 	}
 }
+
+// A PATCH needs the widget to exist, merges onto it and drops a key sent as
+// null; GET reads back what is held.
+func TestUpdateWidget_MergesOntoStored(t *testing.T) {
+	srv, _, _ := testutil.MockPushWardServer(t)
+	cl, ctx := pushward.NewClient(srv.URL, "hlk_test"), context.Background()
+	patch := pushward.UpdateWidgetRequest{Content: &pushward.WidgetContent{Label: "2 of 2 OK"}, ClearContent: []string{"subtitle"}}
+	var herr *pushward.HTTPError
+	if err := cl.UpdateWidget(ctx, "health", patch); !errors.As(err, &herr) || herr.StatusCode != http.StatusNotFound {
+		t.Fatalf("PATCH before create: err = %v, want a 404", err)
+	}
+	if err := cl.CreateWidget(ctx, pushward.CreateWidgetRequest{
+		Slug: "health", Name: "Health",
+		Content: pushward.WidgetContent{Template: pushward.WidgetTemplateStatus, Label: "1 of 2 OK", Subtitle: "web"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.UpdateWidget(ctx, "health", patch); err != nil {
+		t.Fatal(err)
+	}
+	got, err := cl.GetWidget(ctx, "health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := got.Content; got.Name != "Health" || c.Template != pushward.WidgetTemplateStatus || c.Label != "2 of 2 OK" || c.Subtitle != "" {
+		t.Errorf("widget = %+v, want the label patched and the subtitle gone", got)
+	}
+	bad := pushward.UpdateWidgetRequest{Content: &pushward.WidgetContent{Checks: []pushward.WidgetCheck{{Label: " ", Severity: pushward.SeverityCritical}}}}
+	if err := cl.UpdateWidget(ctx, "health", bad); !errors.As(err, &herr) || herr.StatusCode != http.StatusUnprocessableEntity {
+		t.Errorf("PATCH with a blank check label: err = %v, want a 422", err)
+	}
+}

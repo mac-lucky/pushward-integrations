@@ -402,8 +402,9 @@ type MockOptions struct {
 	// RetractDevices is the devices count a retract answers; nil answers 1,
 	// a retract that reached a device.
 	RetractDevices *int
-	// WidgetStatus answers every POST /widgets that validates, like
-	// ActivityStatus; 403 is what a key without the widgets scope gets.
+	// WidgetStatus answers every POST /widgets that validates and every
+	// PATCH /widgets/{slug}, like ActivityStatus; 403 is what a key without
+	// the widgets scope gets.
 	WidgetStatus int
 }
 
@@ -421,6 +422,10 @@ type MockOptions struct {
 // fields out of range and more than 10 tags are a 422 with no code, from the
 // server's schema; the rest of the acknowledge rules are a 400
 // notification.invalid.
+//
+// Widgets are held too: POST /widgets stores one whole (an upsert), PATCH
+// /widgets/{slug} merges onto it and is a 404 widget.not_found for a slug
+// never created, and GET /widgets/{slug} reads it back.
 func MockPushWardServer(t *testing.T) (*httptest.Server, *[]APICall, *sync.Mutex) {
 	t.Helper()
 	return mockPushWardServer(t, MockOptions{})
@@ -504,6 +509,9 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 	// is the id of the latest accepted send. Guarded by mu.
 	receipts := make(map[int64]*mockReceipt)
 	var lastID int64
+	// widgets is each slug's widget (slug, name, content) as the server holds
+	// it: a POST replaces it whole, a PATCH merges onto it. Guarded by mu.
+	widgets := make(map[string]map[string]any)
 
 	mux := http.NewServeMux()
 
@@ -921,7 +929,60 @@ func mockPushWardServer(t *testing.T, opts MockOptions) (*httptest.Server, *[]AP
 			respondError(w, opts.WidgetStatus, "widget rejected")
 			return
 		}
+		var stored map[string]any
+		_ = json.Unmarshal(body, &stored)
+		mu.Lock()
+		widgets[req.Slug] = stored
+		mu.Unlock()
 		respondJSON(w, http.StatusCreated, req)
+	})
+
+	// PATCH merges onto the stored widget (RFC 7396, so a null removes a key)
+	// and validates the result; a slug never created is a 404
+	// widget.not_found.
+	mux.HandleFunc("PATCH /widgets/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		body := recordCall(&calls, &mu, r)
+		var patch map[string]any
+		if err := json.Unmarshal(body, &patch); err != nil || patch == nil {
+			respondError(w, http.StatusBadRequest, "request body must be a JSON object")
+			return
+		}
+		if opts.WidgetStatus >= 400 {
+			respondError(w, opts.WidgetStatus, "widget rejected")
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		stored, ok := widgets[r.PathValue("slug")]
+		if !ok {
+			respondProblem(w, http.StatusNotFound, "widget.not_found", "widget not found")
+			return
+		}
+		merged := mergePatch(cloneJSON(stored), patch)
+		var req widgetRequest
+		b, _ := json.Marshal(merged)
+		if err := json.Unmarshal(b, &req); err != nil {
+			respondError(w, http.StatusBadRequest, "invalid content: "+err.Error())
+			return
+		}
+		if err := validateWidget(&req); err != nil {
+			respondError(w, http.StatusUnprocessableEntity, err.Error())
+			return
+		}
+		widgets[req.Slug] = merged
+		respondJSON(w, http.StatusOK, merged)
+	})
+
+	mux.HandleFunc("GET /widgets/{slug}", func(w http.ResponseWriter, r *http.Request) {
+		recordCall(&calls, &mu, r)
+		mu.Lock()
+		defer mu.Unlock()
+		stored, ok := widgets[r.PathValue("slug")]
+		if !ok {
+			respondProblem(w, http.StatusNotFound, "widget.not_found", "widget not found")
+			return
+		}
+		respondJSON(w, http.StatusOK, stored)
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -1031,6 +1092,17 @@ func UnmarshalBody(t *testing.T, raw json.RawMessage, v any) {
 	if err := json.Unmarshal(raw, v); err != nil {
 		t.Fatalf("failed to unmarshal body: %v (body: %s)", err, string(raw))
 	}
+}
+
+// StoredWidget is the widget a MockPushWardServer holds under slug after
+// every POST and PATCH so far: what a device reloading it would draw.
+func StoredWidget(t *testing.T, srv *httptest.Server, slug string) pushward.Widget {
+	t.Helper()
+	w, err := pushward.NewClient(srv.URL, "hlk_test").GetWidget(t.Context(), slug)
+	if err != nil {
+		t.Fatalf("GET /widgets/%s: %v", slug, err)
+	}
+	return *w
 }
 
 // Thumbhash is a real ThumbHash (of a 32x48 gradient), so a payload carrying it

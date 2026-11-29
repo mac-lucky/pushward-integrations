@@ -82,6 +82,31 @@ func TestUpdateWidget_MergePatchContentType(t *testing.T) {
 	}
 }
 
+// ClearContent sends its keys as null inside content, leaves a key Content
+// sets alone, and changes nothing without it.
+func TestUpdateWidgetRequest_ClearContent(t *testing.T) {
+	v := 7.0
+	for _, c := range []struct {
+		req  UpdateWidgetRequest
+		want string
+	}{
+		{UpdateWidgetRequest{Name: "N", Content: &WidgetContent{Value: &v}}, `{"name":"N","content":{"value":7}}`},
+		{
+			UpdateWidgetRequest{Name: "N", Content: &WidgetContent{Label: "L", Subtitle: "S"}, ClearContent: []string{"subtitle", "checks"}},
+			`{"name":"N","content":{"checks":null,"label":"L","subtitle":"S"}}`,
+		},
+		{UpdateWidgetRequest{ClearContent: []string{"subtitle"}}, `{"content":{"subtitle":null}}`},
+	} {
+		got, err := json.Marshal(c.req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != c.want {
+			t.Errorf("Marshal = %s, want %s", got, c.want)
+		}
+	}
+}
+
 // CreateWidget surfaces widget.limit_exceeded as a typed HTTPError.
 func TestCreateWidget_LimitExceeded(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

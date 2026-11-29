@@ -1153,6 +1153,10 @@ type UpdateWidgetRequest struct {
 	// preserves the stored value; as with the other pointers here, omitempty
 	// means this client cannot express the null-clear form.
 	StaleAfter *int `json:"stale_after,omitempty"`
+	// ClearContent names content keys ("subtitle", "checks") to send as JSON
+	// null, which removes them from the stored content: the one way to clear
+	// a field the omitempty tags leave out. A key Content sets keeps its value.
+	ClearContent []string `json:"-"`
 }
 
 // MediaAttachment is a rich media attachment (image, video, or audio)
