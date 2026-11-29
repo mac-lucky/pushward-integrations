@@ -1,7 +1,8 @@
 // Package healthwidget keeps the status widget a webhook URL names with
 // ?widget=<slug>: one check per monitor, endpoint or app the relay has heard
 // about, each at the severity of its last event. Several providers can feed
-// one widget by naming the same slug.
+// one widget by naming the same slug with the same key: checks are stored per
+// key, while the server keeps one widget per account.
 package healthwidget
 
 import (

@@ -355,7 +355,7 @@ With `ack=1` as well, the resolve still cancels the repeats first.
 https://relay.pushward.app/uptimekuma?widget=health
 ```
 
-The relay also keeps a `status` widget under that slug, with one mark per monitor, endpoint or app at the severity of its last event. Cards and notifications go out as before, and `channels` doesn't hold the widget back. Marks are listed worst first (alphabetical within a severity) and capped at the server's 20, so a check that is down never falls off the end. The widget's label counts the healthy ones ("7 of 9 OK", info counts as healthy), its severity is the worst mark's, and its subtitle names the checks that are down.
+The relay also keeps a `status` widget under that slug, with one mark per monitor, endpoint or app at the severity of its last event. Cards and notifications go out as before, and `channels` doesn't hold the widget back. Marks are listed worst first (alphabetical within a severity) and only the first 20 are drawn, the server's cap, so down checks always get a mark before healthy ones do. With more than 20 down, the rest have no mark but still count in the label and severity. The widget's label counts the healthy ones ("7 of 9 OK", info counts as healthy), its severity is the worst mark's, and its subtitle names the checks that are down.
 
 | Provider | critical | warning | info | success |
 |---|---|---|---|---|
@@ -363,7 +363,7 @@ The relay also keeps a `status` widget under that slug, with one mark per monito
 | Gatus | TRIGGERED | | | RESOLVED |
 | ArgoCD | `sync-failed` | `health-degraded` | `sync-running` | `sync-succeeded`, `deployed` |
 
-Point several services at one slug and they share the widget, which is then named "Health"; fed by one service it carries that service's name. Two Uptime Kuma instances need a slug each: monitor ids repeat across instances, so monitor 1 of one would overwrite monitor 1 of the other. The marks need PushWard 1.34.0 on iOS or 1.8.0 on Android. Older apps draw a plain status widget: label, severity and subtitle, no marks.
+Point several services at one slug and they share the widget, which is then named "Health"; fed by one service it carries that service's name. They must all post with the same integration key: the relay keeps the marks per key, but the widget is one per account, so a service on another key overwrites the widget with only its own checks, and a monitor that is down under the first key loses its mark until that key posts again. Rolling the key starts the marks over the same way: the first webhook under the new key leaves only its own check, and the rest come back with their next event (as after deleting the widget, below). Two Uptime Kuma instances need a slug each: monitor ids repeat across instances, so monitor 1 of one would overwrite monitor 1 of the other. The marks need PushWard 1.34.0 on iOS or 1.8.0 on Android. Older apps draw a plain status widget: label, severity and subtitle, no marks.
 
 A check appears after its first webhook. These services post on a change, so the widget fills in over time, and Gatus posts an endpoint only when it alerts, so one that never failed isn't there. A check drops off 30 days after its last webhook, and one widget keeps at most 100; past that the healthy one heard from longest ago goes. The widget has no `stale_after` on purpose: a healthy fleet sends nothing for days and would read as stale.
 
