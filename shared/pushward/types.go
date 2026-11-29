@@ -606,8 +606,11 @@ type Content struct {
 	// drawn as sent, an optional QR payload (at most 84 bytes of UTF-8) the
 	// Lock Screen draws as a QR code, and an optional EndDate the card counts
 	// down to; the server ends the activity when it passes. Sensitive true
-	// keeps the code off the locked Lock Screen, the watch and the Android
-	// chip, and out of State. The card has no buttons: URL, SecondaryURL,
+	// keeps the code off the Lock Screen, the Dynamic Island, the watch, the
+	// Android lock screen (the whole card is hidden while locked) and the
+	// Android chip, and out of State; the app and the Mac show it. A card made
+	// anew starts unhidden, so send Sensitive on every send of a private code.
+	// The card has no buttons: URL, SecondaryURL,
 	// URLAction, SecondaryURLAction, Alarm, LiveProgress and the image fields
 	// are a 422 here. Progress, State, StartDate and LiveProgress are filled by
 	// the server for older app builds, so leave them unset. Code, QR and
