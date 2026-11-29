@@ -54,6 +54,24 @@ func TestQueueRows(t *testing.T) {
 	}
 }
 
+// Nine failures and nothing queued: the oldest failure goes and nothing is
+// counted as queued. With a download running it stays, still not queued.
+func TestQueueRowsOverflowWithoutQueue(t *testing.T) {
+	since := time.Now()
+	var history []sabnzbd.HistorySlot
+	for i := 9; i >= 1; i-- { // newest first
+		history = append(history, sabnzbd.HistorySlot{Status: "Failed", Name: "nzb-" + string(rune('0'+i)), Completed: since.Unix() + int64(i)})
+	}
+	rows, queued := queueRows(history, nil, since)
+	if len(rows) != pushward.MaxQueueRows || queued != 0 || rows[0].Label != "nzb-2" || rows[7].Label != "nzb-9" {
+		t.Errorf("rows, queued = %+v, %d, want nzb-2..nzb-9 and 0 queued", rows, queued)
+	}
+	rows, queued = queueRows(history, []sabnzbd.QueueSlot{{Filename: "next", Status: "Downloading"}}, since)
+	if len(rows) != pushward.MaxQueueRows || queued != 0 || rows[0].Label != "nzb-3" || rows[7].Label != "next" {
+		t.Errorf("rows, queued = %+v, %d, want nzb-3..nzb-9, the download, and 0 queued", rows, queued)
+	}
+}
+
 func rowsEqual(a, b []pushward.QueueRow) bool {
 	return slices.EqualFunc(a, b, func(x, y pushward.QueueRow) bool {
 		if (x.Progress == nil) != (y.Progress == nil) || (x.Progress != nil && *x.Progress != *y.Progress) {

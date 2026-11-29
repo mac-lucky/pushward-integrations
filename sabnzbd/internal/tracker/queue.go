@@ -55,7 +55,8 @@ func (t *Tracker) queueFrame(ctx context.Context, state string, remaining *int) 
 // post-processing (active, with the step), then the queue in its order (the
 // downloading slot active with its percentage and size left; paused and
 // propagating ones pending with that word). Past pushward.MaxQueueRows the
-// oldest done rows go first, then the last of the queue, which queued counts.
+// oldest done rows go first, then the last waiting slot of the queue, which
+// queued counts, then the oldest of the rest.
 func queueRows(history []sabnzbd.HistorySlot, slots []sabnzbd.QueueSlot, since time.Time) (rows []pushward.QueueRow, queued int) {
 	for _, s := range slices.Backward(history) {
 		row := pushward.QueueRow{Label: cmp.Or(s.Name, "Download")}
@@ -87,12 +88,20 @@ func queueRows(history []sabnzbd.HistorySlot, slots []sabnzbd.QueueSlot, since t
 		rows = append(rows, row)
 	}
 	for len(rows) > pushward.MaxQueueRows {
-		if i := slices.IndexFunc(rows, func(r pushward.QueueRow) bool { return r.Status == pushward.QueueRowDone }); i >= 0 {
-			rows = slices.Delete(rows, i, i+1)
-			continue
+		i := slices.IndexFunc(rows, func(r pushward.QueueRow) bool { return r.Status == pushward.QueueRowDone })
+		if i < 0 {
+			// Only a queue slot is pending; with none left, rows[0] is the
+			// oldest history row, a failure or a job in post-processing.
+			i = 0
+			for j, r := range slices.Backward(rows) {
+				if r.Status == pushward.QueueRowPending {
+					i = j
+					queued++
+					break
+				}
+			}
 		}
-		rows = rows[:len(rows)-1]
-		queued++
+		rows = slices.Delete(rows, i, i+1)
 	}
 	return pushward.ClampQueueRows(rows), queued
 }
