@@ -36,6 +36,29 @@ import (
 // HTTP drain's 5s it stays well inside the default 30s termination grace.
 const flushBudget = 15 * time.Second
 
+// newAPI returns the Huma API on mux with its middleware. Huma serves the
+// OpenAPI 3.1 document at /openapi.json and docs at /docs.
+func newAPI(mux *http.ServeMux) huma.API {
+	humaConfig := huma.DefaultConfig("PushWard Relay", "1.0.0")
+	humaConfig.Info.Description = "Webhook relay that bridges external service webhooks to PushWard push notifications"
+	humaConfig.AllowAdditionalPropertiesByDefault = true
+	humaConfig.FieldsOptionalByDefault = true
+	humaConfig.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
+		"bearerAuth": {
+			Type:   "http",
+			Scheme: "bearer",
+			Description: "PushWard integration key (hlk_...). " +
+				"Pass via Authorization: Bearer hlk_... or HTTP Basic Auth with the key as password.",
+		},
+	}
+	api := humago.New(mux, humaConfig)
+	api.UseMiddleware(humautil.IPRateLimitMiddleware(api))
+	api.UseMiddleware(humautil.AuthMiddleware(api))
+	api.UseMiddleware(humautil.OverridesMiddleware(api))
+	api.UseMiddleware(humautil.KeyRateLimitMiddleware(api))
+	return api
+}
+
 func main() {
 	configPath := flag.String("config", "config.yml", "path to config file")
 	pushwardURL := flag.String("pushward-url", "", "PushWard server URL (overrides config)")
@@ -132,24 +155,7 @@ func main() {
 	// Router
 	mux := server.NewMux(state.ReadyCheck(pool.Ping, state.ReadyGrace))
 
-	// Huma API - auto-generates OpenAPI 3.1 spec at /openapi.json and docs at /docs.
-	humaConfig := huma.DefaultConfig("PushWard Relay", "1.0.0")
-	humaConfig.Info.Description = "Webhook relay that bridges external service webhooks to PushWard push notifications"
-	humaConfig.AllowAdditionalPropertiesByDefault = true
-	humaConfig.FieldsOptionalByDefault = true
-	humaConfig.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
-		"bearerAuth": {
-			Type:   "http",
-			Scheme: "bearer",
-			Description: "PushWard integration key (hlk_...). " +
-				"Pass via Authorization: Bearer hlk_... or HTTP Basic Auth with the key as password.",
-		},
-	}
-	api := humago.New(mux, humaConfig)
-	api.UseMiddleware(humautil.IPRateLimitMiddleware(api))
-	api.UseMiddleware(humautil.AuthMiddleware(api))
-	api.UseMiddleware(humautil.OverridesMiddleware(api))
-	api.UseMiddleware(humautil.KeyRateLimitMiddleware(api))
+	api := newAPI(mux)
 
 	// Poster image resolution. Providers hold a poster.Source unconditionally,
 	// so turning the feature off swaps in a no-op rather than adding a branch to

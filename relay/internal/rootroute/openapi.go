@@ -7,6 +7,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 
 	"github.com/mac-lucky/pushward-integrations/relay/internal/humautil"
+	"github.com/mac-lucky/pushward-integrations/relay/internal/overrides"
 )
 
 // Document adds POST / to api's OpenAPI document. The Router serves it in
@@ -29,12 +30,13 @@ func Document(api huma.API) {
 			"that route off, it gets 404.",
 		Tags:     []string{"Root"},
 		Security: []map[string][]string{{"bearerAuth": {}}},
-		Parameters: []*huma.Param{{
+		// The overrides pass through to whichever route handles the request.
+		Parameters: append([]*huma.Param{{
 			Name:        "source",
 			In:          "query",
 			Description: "Names the sending service for the universal route: its notifications are grouped under it, and one with no title of its own is titled after it",
 			Schema:      &huma.Schema{Type: huma.TypeString, MaxLength: &maxSourceLen, Pattern: "^[a-z0-9-]*$"},
-		}},
+		}}, overrides.Params()...),
 		RequestBody: &huma.RequestBody{
 			Required: true,
 			Content: map[string]*huma.MediaType{

@@ -46,7 +46,7 @@ func RegisterRoutes(api huma.API, store state.Store, clients *client.Pool, cfg *
 	humautil.RegisterWebhook(api, "/proxmox", "post-proxmox-webhook",
 		"Receive Proxmox notification webhook",
 		"Processes Proxmox infrastructure events (vzdump, replication, fencing, package-updates).",
-		[]string{"Proxmox"}, h.handleWebhook)
+		[]string{"Proxmox"}, h.handleWebhook, humautil.QueueTemplate)
 	return h
 }
 

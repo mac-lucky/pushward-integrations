@@ -60,7 +60,7 @@ func RegisterRoutes(api huma.API, store state.Store, clients *client.Pool, cfg *
 	humautil.RegisterWebhook(api, "/gitea", "post-gitea-webhook",
 		"Receive Gitea Actions webhook",
 		"Processes Gitea workflow_run and workflow_job events into a live build-progress Live Activity.",
-		[]string{"Gitea"}, h.handleGitea)
+		[]string{"Gitea"}, h.handleGitea, humautil.QueueTemplate)
 	humautil.RegisterWebhook(api, "/forgejo", "post-forgejo-webhook",
 		"Receive Forgejo Actions webhook",
 		"Processes Forgejo action_run_* completion events into a Live Activity.",

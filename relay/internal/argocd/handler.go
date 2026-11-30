@@ -161,7 +161,7 @@ func RegisterRoutes(api huma.API, store state.Store, clients *client.Pool, cfg *
 	humautil.RegisterWebhook(api, "/argocd", "post-argocd-webhook",
 		"Receive ArgoCD sync webhook",
 		"Processes ArgoCD application sync lifecycle events.",
-		[]string{"ArgoCD"}, h.handleWebhook)
+		[]string{"ArgoCD"}, h.handleWebhook, humautil.HealthWidget)
 	return h
 }
 

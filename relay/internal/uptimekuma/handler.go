@@ -59,7 +59,7 @@ func RegisterRoutes(api huma.API, store state.Store, clients *client.Pool, cfg *
 	humautil.RegisterWebhook(api, "/uptimekuma", "post-uptimekuma-webhook",
 		"Receive Uptime Kuma webhook",
 		"Processes Uptime Kuma monitor status events (DOWN/UP/PENDING/MAINTENANCE).",
-		[]string{"Uptime Kuma"}, h.handleWebhook)
+		[]string{"Uptime Kuma"}, h.handleWebhook, humautil.HealthWidget)
 	return h
 }
 

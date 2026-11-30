@@ -56,7 +56,7 @@ func RegisterRoutes(api huma.API, store state.Store, clients *client.Pool, cfg *
 	humautil.RegisterWebhook(api, "/gatus", "post-gatus-webhook",
 		"Receive Gatus health check webhook",
 		"Processes Gatus endpoint health check alerts (TRIGGERED/RESOLVED).",
-		[]string{"Gatus"}, h.handleWebhook)
+		[]string{"Gatus"}, h.handleWebhook, humautil.HealthWidget)
 	return h
 }
 

@@ -9,6 +9,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
 
+	"github.com/mac-lucky/pushward-integrations/relay/internal/overrides"
 	"github.com/mac-lucky/pushward-integrations/shared/pushward"
 )
 
@@ -102,9 +103,19 @@ const MaxWebhookBytes = 1 << 20
 // RegisterWebhook for a route that is reached some other way than its path.
 func Hidden(op *huma.Operation) { op.Hidden = true }
 
+// QueueTemplate documents ?template= on a route that draws the queue card.
+func QueueTemplate(op *huma.Operation) {
+	op.Parameters = append(op.Parameters, overrides.TemplateParam())
+}
+
+// HealthWidget documents ?widget= on a route that feeds a health widget.
+func HealthWidget(op *huma.Operation) {
+	op.Parameters = append(op.Parameters, overrides.WidgetParam())
+}
+
 // RegisterWebhook registers a POST webhook endpoint with common defaults
-// (1 MB body limit, bearer auth, 200 default status). opts adjust the
-// operation before it is registered.
+// (1 MB body limit, bearer auth, 200 default status, the query overrides
+// documented). opts adjust the operation before it is registered.
 func RegisterWebhook[I, O any](api huma.API, path, operationID, summary, description string, tags []string, handler func(ctx context.Context, input *I) (*O, error), opts ...func(*huma.Operation)) {
 	op := huma.Operation{
 		OperationID:   operationID,
@@ -116,6 +127,7 @@ func RegisterWebhook[I, O any](api huma.API, path, operationID, summary, descrip
 		Security:      webhookSecurity,
 		MaxBodyBytes:  MaxWebhookBytes,
 		DefaultStatus: http.StatusOK,
+		Parameters:    overrides.Params(),
 	}
 	for _, o := range opts {
 		o(&op)
@@ -139,6 +151,7 @@ func RegisterDelete[I, O any](api huma.API, path, operationID, summary, descript
 		Security:      webhookSecurity,
 		MaxBodyBytes:  1 << 20,
 		DefaultStatus: http.StatusOK,
+		Parameters:    overrides.Params(),
 	}, handler)
 }
 
