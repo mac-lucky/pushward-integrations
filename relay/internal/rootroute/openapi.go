@@ -15,7 +15,7 @@ import (
 func Document(api huma.API) {
 	reg := api.OpenAPI().Components.Schemas
 	response := reg.Schema(reflect.TypeOf(humautil.WebhookResponse{}.Body), true, "WebhookResponseBody")
-	problem := reg.Schema(reflect.TypeOf(huma.ErrorModel{}), true, "ErrorModel")
+	problem := reg.Schema(reflect.TypeFor[huma.ErrorModel](), true, "ErrorModel")
 	maxSourceLen := 32 // the universal route's limit on ?source=
 	api.OpenAPI().AddOperation(&huma.Operation{
 		OperationID: "post-root-webhook",
