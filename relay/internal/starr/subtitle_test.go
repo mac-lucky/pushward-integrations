@@ -66,3 +66,35 @@ func TestFormatSubtitle_FullSeason(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+func TestFormatSubtitle_MissingParts(t *testing.T) {
+	ep := []SonarrEpisode{{SeasonNumber: 1, EpisodeNumber: 5}}
+	cases := []struct {
+		name     string
+		series   SonarrSeries
+		episodes []SonarrEpisode
+		quality  string
+		want     string
+	}{
+		{"nothing", SonarrSeries{}, nil, "", "Sonarr"},
+		{"quality only", SonarrSeries{}, nil, "1080p", "1080p"},
+		{"episode only", SonarrSeries{}, ep, "", "S01E05"},
+		{"episode and quality", SonarrSeries{}, ep, "1080p", "S01E05 · 1080p"},
+		{"title only", SonarrSeries{Title: "Breaking Bad"}, nil, "", "Breaking Bad"},
+		{"title and quality", SonarrSeries{Title: "Breaking Bad"}, nil, "1080p", "Breaking Bad · 1080p"},
+	}
+	for _, c := range cases {
+		if got := FormatSubtitle(c.series, c.episodes, c.quality); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestRadarrSubtitle_NoTitle(t *testing.T) {
+	if got, want := radarrSubtitle("", "1080p"), "Radarr · 1080p"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if got, want := radarrSubtitle("", ""), "Radarr"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

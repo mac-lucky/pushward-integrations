@@ -16,12 +16,12 @@ import (
 //	2-3 consecutive:       "Breaking Bad - S02E05-E07 · 1080p"
 //	2-3 non-consecutive:   "Breaking Bad - S02E05, S02E07 · 1080p"
 //	Full season (>3, same): "Breaking Bad - Season 2 (13 episodes) · 1080p"
+//
+// A payload without a series title, episodes or quality (some senders strip them) still gives a
+// non-empty line: pushward-server refuses an activity with an empty name.
 func FormatSubtitle(series SonarrSeries, episodes []SonarrEpisode, quality string) string {
 	if len(episodes) == 0 {
-		if quality != "" {
-			return series.Title + text.SepDot + quality
-		}
-		return series.Title
+		return joinSubtitle(series.Title, "", quality)
 	}
 
 	// Sort episodes for consistent display
@@ -53,11 +53,28 @@ func FormatSubtitle(series SonarrSeries, episodes []SonarrEpisode, quality strin
 		epPart = strings.Join(parts, ", ")
 	}
 
-	subtitle := series.Title + " - " + epPart
-	if quality != "" {
-		subtitle += text.SepDot + quality
+	return joinSubtitle(series.Title, epPart, quality)
+}
+
+// joinSubtitle builds "Title - S01E05 · 1080p" from the parts present, "Sonarr" when none is.
+func joinSubtitle(title, episodes, quality string) string {
+	s := title
+	if episodes != "" {
+		if s != "" {
+			s += " - "
+		}
+		s += episodes
 	}
-	return subtitle
+	if quality != "" {
+		if s != "" {
+			s += text.SepDot
+		}
+		s += quality
+	}
+	if s == "" {
+		return "Sonarr"
+	}
+	return s
 }
 
 func allSameSeason(episodes []SonarrEpisode) bool {

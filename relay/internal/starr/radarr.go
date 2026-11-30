@@ -1,6 +1,7 @@
 package starr
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -107,7 +108,10 @@ func movieTitle(m RadarrMovie) string {
 }
 
 func radarrSubtitle(title, quality string) string {
-	subtitle := "Radarr" + text.SepDot + text.Truncate(title, 40)
+	subtitle := "Radarr"
+	if title != "" {
+		subtitle += text.SepDot + text.Truncate(title, 40)
+	}
 	if quality != "" {
 		subtitle += text.SepDot + quality
 	}
@@ -213,7 +217,7 @@ func (h *Handler) handleRadarrGrab(ctx context.Context, userKey string, log *slo
 	if !alreadyTracked {
 		endedTTL := int(h.config.CleanupDelay.Seconds())
 		staleTTL := int(h.config.StaleTimeout.Seconds())
-		if err := cl.CreateActivity(ctx, slug, title, ov.PriorityOr(h.config.Priority), endedTTL, staleTTL, h.config.CreateOptions()...); err != nil {
+		if err := cl.CreateActivity(ctx, slug, cmp.Or(title, "Radarr"), ov.PriorityOr(h.config.Priority), endedTTL, staleTTL, h.config.CreateOptions()...); err != nil {
 			log.Error("failed to create activity", "slug", slug, "error", err)
 			h.deleteTrackedSlug(ctx, userKey, mapKey)
 			return createFailed(ov, err)
@@ -322,7 +326,7 @@ func (h *Handler) handleRadarrDownload(ctx context.Context, userKey string, log 
 
 		endedTTL := int(h.config.CleanupDelay.Seconds())
 		staleTTL := int(h.config.StaleTimeout.Seconds())
-		if err := cl.CreateActivity(ctx, slug, title, ov.PriorityOr(h.config.Priority), endedTTL, staleTTL, h.config.CreateOptions()...); err != nil {
+		if err := cl.CreateActivity(ctx, slug, cmp.Or(title, "Radarr"), ov.PriorityOr(h.config.Priority), endedTTL, staleTTL, h.config.CreateOptions()...); err != nil {
 			log.Error("failed to create activity", "slug", slug, "error", err)
 			h.deleteTrackedSlug(ctx, userKey, mapKey)
 			return createFailed(ov, err)
