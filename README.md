@@ -311,3 +311,7 @@ Bridges log structured JSON to stdout - `docker logs -f <container>` (or `kubect
 
 - Go 1.27.2 (workspace toolchain) and Docker for builds.
 - A running PushWard server, an `hlk_` integration key, the PushWard app, and the backend each bridge integrates with (see [Prerequisites](#prerequisites)).
+
+## License
+
+AGPL-3.0-only, see [LICENSE](LICENSE). Running a bridge or the relay for yourself needs nothing from you; if you run a modified copy as a service for other people, the license asks you to publish your changes.

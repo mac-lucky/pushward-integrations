@@ -201,4 +201,4 @@ GitHub's in ways that matter, and they are all covered by tests and by the fixtu
 
 ## License
 
-MIT, same as the rest of this repository.
+AGPL-3.0-only, same as the rest of this repository.
