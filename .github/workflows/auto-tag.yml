@@ -7,7 +7,8 @@ name: Auto Tag
 # which tag all six. Code changes are released by hand, as are minor and
 # major versions: shared/ also carries test helpers and doc comments, and a
 # trigger on its Go files would cut six releases for each of those. The relay
-# is never tagged here: its tag is the production deploy.
+# gets only a release candidate here (the relay job below): its final tag is
+# the production deploy.
 #
 # A push compares each bridge's inputs at HEAD with its newest `<bridge>/v*`
 # tag, not with the push's "before" commit, so a run that was cancelled while
@@ -130,6 +131,37 @@ jobs:
     with:
       mode: patch
       tag_prefix: ${{ matrix.bridge }}/
+    secrets:
+      CI_APP_CLIENT_ID: ${{ secrets.CI_APP_CLIENT_ID }}
+      CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
+
+  # The relay's release candidate, relay/vX.Y.(Z+1)-rc.N. It is cut only when
+  # everything since the newest relay/vX.Y.Z is a dependency bump: version
+  # changes in relay's or shared's go.mod, their go.sum, the base image and Go
+  # version in relay/Dockerfile, pin-only workflow changes, and paths that never
+  # reach the image. Relay or shared code, or any other change, holds it until
+  # the next release cut by hand. The check is release/deps-only-gate.py in
+  # mac-lucky/actions-shared-workflows, run by the reusable.
+  #
+  # release.yml tests the candidate and publishes it as
+  # pushward-relay:X.Y.Z-rc.N only: no X.Y, no latest, and a semver range
+  # without a prerelease never selects it. promote.yml then tags relay/vX.Y.Z
+  # on the same commit. A dispatch is a bridge rebuild and skips this job.
+  relay:
+    name: Relay release candidate
+    if: github.event_name == 'push'
+    # promote.yml is the other job that tags the relay.
+    concurrency:
+      group: relay-release
+      cancel-in-progress: false
+    uses: mac-lucky/actions-shared-workflows/.github/workflows/auto-tag-reusable.yml@master
+    with:
+      mode: rc
+      tag_prefix: relay/
+      deps: relay/go.mod relay/go.sum relay/Dockerfile shared/go.mod shared/go.sum
+      # promote.yml repeats deps and ignore; change both together. shared/e2e
+      # is the notification sealing code, not tests: it holds.
+      ignore: '** !relay/** !shared/** **/*.md **/*_test.go **/testdata/** go.work'
     secrets:
       CI_APP_CLIENT_ID: ${{ secrets.CI_APP_CLIENT_ID }}
       CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}

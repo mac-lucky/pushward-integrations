@@ -1,0 +1,74 @@
+name: Promote
+
+# Releases the relay from a release candidate (auto-tag.yml's relay job cuts
+# them), or rolls back a relay release made that way. The release automation
+# dispatches it on main and finds its runs again by the run name; a person can
+# run it too. Give exactly one input.
+#
+# rc_tag (relay/vX.Y.Z-rc.N) tags relay/vX.Y.Z on the candidate's commit. It
+# has to be the newest candidate for that version and still pass the
+# dependency-only check, and main must not carry a .release-hold.
+#
+# rollback_of (relay/vX.Y.Z) has to be the newest relay release and a promoted
+# one. It tags relay/vX.Y.(Z+1) on the release before it, so the deploy goes
+# back to that content, and opens a pull request that restores that release's
+# dependency files on main and adds .release-hold. The PR merges itself once
+# "All checks passed" is green. While the hold is on main nothing is released
+# automatically, and the first relay release after a rollback is cut by hand.
+#
+# Either tag starts release.yml like a hand-cut one, tests included.
+
+run-name: ${{ inputs.rollback_of && format('rollback {0}', inputs.rollback_of) || format('promote {0}', inputs.rc_tag) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      rc_tag:
+        description: 'Release candidate to promote (relay/vX.Y.Z-rc.N)'
+        required: false
+        type: string
+        default: ''
+      rollback_of:
+        description: 'Promoted relay release to roll back (relay/vX.Y.Z)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  inputs:
+    name: Check the inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Exactly one of rc_tag and rollback_of
+        env:
+          RC_TAG: ${{ inputs.rc_tag }}
+          ROLLBACK_OF: ${{ inputs.rollback_of }}
+        run: |
+          if [ -n "$RC_TAG" ] && [ -n "$ROLLBACK_OF" ] || [ -z "$RC_TAG$ROLLBACK_OF" ]; then
+            echo "::error::give exactly one of rc_tag and rollback_of"
+            exit 1
+          fi
+
+  release:
+    name: ${{ inputs.rollback_of && 'Roll back' || 'Promote' }}
+    needs: inputs
+    # auto-tag.yml's relay job is the other one that tags the relay.
+    concurrency:
+      group: relay-release
+      cancel-in-progress: false
+    uses: mac-lucky/actions-shared-workflows/.github/workflows/auto-tag-reusable.yml@master
+    with:
+      mode: ${{ inputs.rollback_of && 'rollback' || 'promote' }}
+      tag_prefix: relay/
+      rc_tag: ${{ inputs.rc_tag }}
+      rollback_of: ${{ inputs.rollback_of }}
+      # Same deps and ignore as auto-tag.yml's relay job; change both together.
+      deps: relay/go.mod relay/go.sum relay/Dockerfile shared/go.mod shared/go.sum
+      ignore: '** !relay/** !shared/** **/*.md **/*_test.go **/testdata/** go.work'
+    secrets:
+      CI_APP_CLIENT_ID: ${{ secrets.CI_APP_CLIENT_ID }}
+      CI_APP_PRIVATE_KEY: ${{ secrets.CI_APP_PRIVATE_KEY }}
