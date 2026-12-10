@@ -1028,12 +1028,16 @@ func (h *Handler) buildGroupedMetadata(g *alertGroup, representative alert, name
 	// The instance the apps file this push under. A label common to the
 	// group is set on that alert too, so it is the named label or comes after
 	// it in instanceKeyLabels and does not change which instance that is.
+	// The row is that alert's in the apps, so its start time and its silence
+	// and rule links are too. The banner stays the representative's.
+	linked := representative
 	if named != nil {
 		meta.add(named.label, named.value)
+		linked = named.alert
 	}
-	meta.add("starts_at", normalizeTimestamp(representative.StartsAt))
-	meta.add("silence_url", text.SanitizeURL(representative.SilenceURL))
-	meta.add("generator_url", text.SanitizeURL(representative.GeneratorURL))
+	meta.add("starts_at", normalizeTimestamp(linked.StartsAt))
+	meta.add("silence_url", text.SanitizeURL(linked.SilenceURL))
+	meta.add("generator_url", text.SanitizeURL(linked.GeneratorURL))
 
 	for _, key := range []string{"severity", "job", "job_name", "namespace", "cluster", "grafana_folder"} {
 		if v := commonLabelValue(allAlerts, key); v != "" && !meta.has(key) {

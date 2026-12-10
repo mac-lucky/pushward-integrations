@@ -814,6 +814,48 @@ func TestGroupedPushNamesAnInstance(t *testing.T) {
 	})
 }
 
+// The row of a group's push in the apps is the instance it names, so its start
+// time, silence and rule links are that alert's. The banner stays the group's
+// first alert's: b fired alone first, so the grown group's push names b while
+// listing a first.
+func TestGroupedPushLinksTheNamedInstance(t *testing.T) {
+	alert := func(inst, startsAt string) string {
+		return `{"status": "firing", "labels": {"alertname": "X", "instance": "` + inst + `", "job": "node"},
+			"annotations": {"summary": "X on ` + inst + `"}, "fingerprint": "X-` + inst + `", "startsAt": "` + startsAt + `",
+			"generatorURL": "https://grafana.example.com/alerting/grafana/` + inst + `/view",
+			"silenceURL": "https://grafana.example.com/alerting/silence/new?matcher=instance%3D` + inst + `",
+			"dashboardURL": "https://grafana.example.com/d/` + inst + `",
+			"imageURL": "https://grafana.example.com/render/` + inst + `.png"}`
+	}
+	a, b := alert("a", "2026-12-01T10:00:00Z"), alert("b", "2026-12-01T08:15:00Z")
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerAt(t, srv.URL)
+	for _, payload := range []string{`{"alerts": [` + b + `]}`, `{"alerts": [` + a + `, ` + b + `]}`} {
+		if w := postWith(t, h, "", payload); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+	}
+	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+	if len(ns) != 2 {
+		t.Fatalf("%d notifications, want b's push and the group's", len(ns))
+	}
+	assertSameRequest(t, ns[1], pushward.SendNotificationRequest{
+		Title: "X", Subtitle: "Grafana · 2 firing", Body: "X · a, b",
+		ThreadID: "grafana", CollapseID: text.SlugHash("grafana", "X", 6), Level: pushward.LevelActive,
+		Source: "grafana", SourceDisplayName: "Grafana",
+		URL: "https://grafana.example.com/d/a", Media: pushward.MediaImage("https://grafana.example.com/render/a.png"),
+		Metadata: map[string]string{
+			"firing_count": "2", "resolved_count": "0", "alertname": "X", "instance": "b", "job": "node",
+			"starts_at":     "2026-12-01T08:15:00Z",
+			"silence_url":   "https://grafana.example.com/alerting/silence/new?matcher=instance%3Db",
+			"generator_url": "https://grafana.example.com/alerting/grafana/b/view",
+			"a":             "Firing · X on a\nSilence: https://grafana.example.com/alerting/silence/new?matcher=instance%3Da",
+			"b":             "Firing · X on b\nSilence: https://grafana.example.com/alerting/silence/new?matcher=instance%3Db",
+		},
+		Push: pushward.BoolPtr(true),
+	})
+}
+
 // The record of instances the apps count as firing keeps maxOpenKeys of
 // them. One past that is left out, and set says so; one already listed
 // stays.
