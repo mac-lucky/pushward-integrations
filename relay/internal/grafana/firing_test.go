@@ -1,6 +1,7 @@
 package grafana
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mac-lucky/pushward-integrations/relay/internal/ack/acktest"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/state"
@@ -334,6 +336,85 @@ func cmpOr(s, fallback string) string {
 		return fallback
 	}
 	return s
+}
+
+// An alert can still be firing from pushes the relay sent before it named an
+// instance in a group's push. What it recorded of its last push then tells
+// which key that push left firing in the apps: the instance of a push about
+// one alert, or the job a group's alerts shared.
+var (
+	singleBefore = pushward.SendNotificationRequest{Title: "X", Body: "X on b", Metadata: map[string]string{
+		"alertname": "X", "instance": "b", "job": "node", "fingerprint": "X-b", "annotation_summary": "X on b",
+	}}
+	groupBefore = pushward.SendNotificationRequest{Title: "X", Body: "X · a, b", Metadata: map[string]string{
+		"firing_count": "2", "resolved_count": "0", "alertname": "X", "job": "node",
+		"a": "Firing · X on a", "b": "Firing · X on b",
+	}}
+)
+
+// storeWithLast is a store holding the record the relay before wrote of the
+// last push about X.
+func storeWithLast(t *testing.T, firing ...string) *state.MemoryStore {
+	t.Helper()
+	store := state.NewMemoryStore()
+	raw, err := json.Marshal(alertGroupState{Firing: firing, Resolved: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set(context.Background(), "grafana", testKey, text.SlugHash("grafana", "X", 6), "", raw, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func TestAppsCountAlertsFiringAcrossTheUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		before pushward.SendNotificationRequest
+		firing []string
+		steps  []firingStep
+	}{
+		{"one alert, then a group", singleBefore, []string{"X-b"}, []firingStep{
+			{[]fa{fire("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+			{[]fa{resolve("X", "a"), resolve("X", "b")}, map[string]int{}},
+		}},
+		{"a group that shrinks", groupBefore, []string{"X-a", "X-b"}, []firingStep{
+			{[]fa{resolve("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+			{[]fa{resolve("X", "b")}, map[string]int{}},
+		}},
+		{"a group that resolves at once", groupBefore, []string{"X-a", "X-b"}, []firingStep{
+			{[]fa{resolve("X", "a"), resolve("X", "b")}, map[string]int{}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storeWithLast(t, tc.firing...)
+			testFiringSequence(t, "", labelSets[0].labels, store, []pushward.SendNotificationRequest{tc.before}, tc.steps)
+		})
+	}
+}
+
+// The row that answers a group's push from before is filed under the job
+// alone, and goes out ahead of the push.
+func TestPairingRowForAGroupPushFromBefore(t *testing.T) {
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerWith(t, srv.URL, storeWithLast(t, "X-a", "X-b"))
+	if w := postWith(t, h, "", firingWebhook(resolve("X", "a"), fire("X", "b"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+	if len(ns) != 2 {
+		t.Fatalf("%d notifications, want the row and the push", len(ns))
+	}
+	assertSameRequest(t, ns[0], pushward.SendNotificationRequest{
+		Title: "X", Subtitle: "Grafana", Body: "Resolved · X",
+		ThreadID: "grafana", CollapseID: text.SlugHash("grafana", "X", 6), Level: pushward.LevelPassive,
+		Source: "grafana", SourceDisplayName: "Grafana",
+		Metadata: map[string]string{"alertname": "X", "job": "node"},
+		Push:     pushward.BoolPtr(false),
+	})
+	if ns[1].Push == nil || !*ns[1].Push || ns[1].Metadata["instance"] != "b" {
+		t.Errorf("push = %+v, want the group's, filed under b", ns[1])
+	}
 }
 
 // The notification a resolved instance gets so the apps stop counting it is

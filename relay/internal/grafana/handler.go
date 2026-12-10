@@ -77,6 +77,10 @@ type alertGroupState struct {
 	// next webhook goes out, and its alerts firing are still those of the push
 	// before, or none after a resolve.
 	Unsent bool `json:"unsent,omitempty"`
+	// Keyed marks a "" row written since every push names an instance and
+	// the open row tracks them. A row without it is from before, and
+	// carriedOver reads what its push left in the apps.
+	Keyed bool `json:"keyed,omitempty"`
 }
 
 // With ?retract=1 an alert name keeps its state in rows by sub key. lastSub
@@ -293,6 +297,10 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 
 		// Build and send notification.
 		keys := instanceKeysOf(g)
+		var older *instanceKey
+		if open != nil {
+			older = carriedOver(prev, g, open)
+		}
 		named := keys.pick(open, firing)
 		var req pushward.SendNotificationRequest
 		if len(g.firing)+len(g.resolved) == 1 {
@@ -311,7 +319,7 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 
 		var next openKeys
 		if open != nil {
-			next = h.sendPairingRows(ctx, cl, log, g, keys, named, open)
+			next = h.sendPairingRows(ctx, cl, log, g, keys, named, older, open)
 		}
 
 		// Only a fingerprint that was not firing before starts repeats. A
@@ -361,6 +369,7 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 		if ov.Retract() {
 			h.saveName(ctx, userKey, stateKey, ownSub, currentState, log)
 		} else {
+			currentState.Keyed = true
 			h.updateState(ctx, userKey, stateKey, "", currentState, log)
 			// The "" row is the last push now. Only this row: the g- rows
 			// still show what other groups have firing.
@@ -677,11 +686,46 @@ func (o openKeys) set(k *instanceKey) {
 	}
 }
 
+// carriedOver reads the alert name's last push when a relay from before the
+// open rows sent it (prev has no Keyed), as far as g names every alert that
+// push was about. A push about one alert named its instance, which goes into
+// open. A push about a group named the first of job, job_name and namespace
+// its alerts had in common, or nothing the apps could pair; that key is
+// returned, with one of those alerts, for a pairing row of its own.
+func carriedOver(prev *alertGroupState, g *alertGroup, open openKeys) *instanceKey {
+	if prev == nil || prev.Keyed || len(prev.Firing) == 0 {
+		return nil
+	}
+	all := slices.Concat(g.firing, g.resolved)
+	var pushed []alert
+	for _, fp := range slices.Concat(prev.Firing, prev.Resolved) {
+		i := slices.IndexFunc(all, func(a alert) bool { return a.Fingerprint == fp })
+		if i < 0 {
+			return nil
+		}
+		pushed = append(pushed, all[i])
+	}
+	if len(pushed) == 1 {
+		if label, value := keyOf(pushed[0]); value != "" {
+			open.set(&instanceKey{label: label, value: value, firing: true})
+		}
+		return nil
+	}
+	for _, label := range []string{"job", "job_name", "namespace"} {
+		if v := text.TruncateHard(commonLabelValue(pushed, label), maxMetaValueLen); v != "" {
+			return &instanceKey{label: label, value: v, alert: pushed[0]}
+		}
+	}
+	return nil
+}
+
 // sendPairingRows sends the pairing rows of g, notifications without a push
 // that read as a resolved push: one for each instance of g that the apps still
 // count as firing, has nothing firing in g and is not the one the push about g
-// names. It returns the open keys once those are in.
-func (h *Handler) sendPairingRows(ctx context.Context, cl *pushward.Client, log *slog.Logger, g *alertGroup, keys instanceKeys, named *instanceKey, open openKeys) openKeys {
+// names, and one for older, the key a push from before the open rows named,
+// unless the push about g names it too. It returns the open keys once those
+// are in.
+func (h *Handler) sendPairingRows(ctx context.Context, cl *pushward.Client, log *slog.Logger, g *alertGroup, keys instanceKeys, named, older *instanceKey, open openKeys) openKeys {
 	next := maps.Clone(open)
 	ov := overrides.FromContext(ctx)
 	sent := 0
@@ -700,9 +744,14 @@ func (h *Handler) sendPairingRows(ctx context.Context, cl *pushward.Client, log 
 		delete(next, openID(value))
 		return true
 	}
+	if older != nil && (named == nil || named.value != older.value) {
+		send(olderRow(g, older), older.value)
+	} else {
+		older = nil
+	}
 	for i := range keys {
 		k := &keys[i]
-		if k.firing || k == named || !open.has(k.value) {
+		if k.firing || k == named || !open.has(k.value) || (older != nil && k.value == older.value) {
 			continue
 		}
 		if !send(h.buildSingleNotification(&alertGroup{alertname: g.alertname, resolved: []alert{k.alert}}), k.value) {
@@ -710,6 +759,24 @@ func (h *Handler) sendPairingRows(ctx context.Context, cl *pushward.Client, log 
 		}
 	}
 	return next
+}
+
+// olderRow is the pairing row for k, the key a push about a group named
+// before the open rows: a resolved notification filed under that key alone.
+func olderRow(g *alertGroup, k *instanceKey) pushward.SendNotificationRequest {
+	meta := newMetaMap()
+	meta.add("alertname", k.alert.Labels["alertname"])
+	meta.add(k.label, k.value)
+	return pushward.SendNotificationRequest{
+		Title:      g.alertname,
+		Subtitle:   "Grafana",
+		Body:       "Resolved" + text.SepDot + g.alertname,
+		ThreadID:   "grafana",
+		CollapseID: text.SlugHash("grafana", g.alertname, 6),
+		Source:     "grafana",
+		Level:      pushward.LevelPassive,
+		Metadata:   meta.result(),
+	}
 }
 
 // saveOpen stores next as the alert name's open keys for StaleTimeout, or
