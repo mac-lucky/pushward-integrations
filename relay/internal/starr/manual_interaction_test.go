@@ -156,7 +156,7 @@ func TestManualInteractionPush(t *testing.T) {
 			want: pushward.SendNotificationRequest{
 				Title:             "Sonarr",
 				Subtitle:          sonarrRelease,
-				Body:              manualInteractionDefaultReason,
+				Body:              byIDReason,
 				ThreadID:          "sonarr",
 				CollapseID:        "sonarr-manual-interaction-f45e1b72e371",
 				Level:             pushward.LevelActive,
@@ -175,7 +175,7 @@ func TestManualInteractionPush(t *testing.T) {
 			want: pushward.SendNotificationRequest{
 				Title:             "Radarr",
 				Subtitle:          radarrRelease,
-				Body:              manualInteractionDefaultReason,
+				Body:              "Unknown Movie",
 				ThreadID:          "radarr",
 				CollapseID:        "radarr-manual-interaction-f45e1b72e371",
 				Level:             pushward.LevelActive,
@@ -185,15 +185,13 @@ func TestManualInteractionPush(t *testing.T) {
 			},
 		},
 		{
-			// The unmatched push reads its reason only from downloadInfo, so the
-			// downloadStatusMessages Sonarr sends leave the default body.
-			name:    "sonarr without a series is unchanged",
+			name:    "sonarr without a series shows the reason",
 			route:   "/sonarr",
 			payload: fixture(t, "sonarr/manual_interaction_unknown_series.json"),
 			want: pushward.SendNotificationRequest{
 				Title:             "Sonarr",
 				Subtitle:          "Some.Unmatched.Show.S01E01.1080p.WEB-DL.H264-GROUP",
-				Body:              manualInteractionDefaultReason,
+				Body:              "Unknown Series",
 				ThreadID:          "sonarr",
 				CollapseID:        "sonarr-manual-interaction-767ac96b6547",
 				Level:             pushward.LevelActive,
@@ -203,18 +201,36 @@ func TestManualInteractionPush(t *testing.T) {
 			},
 		},
 		{
-			name:    "radarr without a movie is unchanged",
+			name:    "radarr without a movie shows the reason",
 			route:   "/radarr",
 			payload: fixture(t, "radarr/manual_interaction_unknown_movie.json"),
 			want: pushward.SendNotificationRequest{
 				Title:             "Radarr",
 				Subtitle:          "Some.Unmatched.Movie.2024.2160p.WEB-DL.DDP5.1.H265-GROUP",
-				Body:              manualInteractionDefaultReason,
+				Body:              "Unknown Movie",
 				ThreadID:          "radarr",
 				CollapseID:        "radarr-manual-interaction-767ac96b6547",
 				Level:             pushward.LevelActive,
 				Source:            "radarr",
 				SourceDisplayName: "Radarr",
+				Push:              pushward.BoolPtr(true),
+			},
+		},
+		{
+			name:  "sonarr without a series or a reason keeps the default body",
+			route: "/sonarr",
+			payload: `{"eventType":"ManualInteractionRequired","downloadId":"dl-1",
+				"downloadInfo":{"quality":"HDTV-1080p","title":"` + sonarrRelease + `"},
+				"downloadStatusMessages":[{"title":"` + sonarrRelease + `","messages":[" "]}]}`,
+			want: pushward.SendNotificationRequest{
+				Title:             "Sonarr",
+				Subtitle:          sonarrRelease,
+				Body:              manualInteractionDefaultReason,
+				ThreadID:          "sonarr",
+				CollapseID:        "sonarr-manual-interaction-f45e1b72e371",
+				Level:             pushward.LevelActive,
+				Source:            "sonarr",
+				SourceDisplayName: "Sonarr",
 				Push:              pushward.BoolPtr(true),
 			},
 		},
@@ -406,54 +422,90 @@ func TestStarrAppPushesKeepTheirThreads(t *testing.T) {
 	}
 }
 
-func TestManualInteractionReasons(t *testing.T) {
+func TestManualInteractionReason(t *testing.T) {
 	msgs := func(m ...string) []ManualDLStatusMsg { return []ManualDLStatusMsg{{Title: "t", Messages: m}} }
 	for _, tc := range []struct {
-		name                  string
-		p                     ManualInteractionPayload
-		wantReason, wantMedia string
+		name string
+		p    ManualInteractionPayload
+		want string
 	}{
-		{"top level, as Radarr and Sonarr send it", ManualInteractionPayload{DownloadStatusMessages: msgs("Unknown Series")}, "", "Unknown Series"},
-		{"inside downloadInfo", ManualInteractionPayload{DownloadInfo: ManualDLInfo{StatusMessages: msgs("Cannot import")}}, "Cannot import", "Cannot import"},
-		{"both", ManualInteractionPayload{
+		{"top level, as Radarr and Sonarr send it", ManualInteractionPayload{DownloadStatusMessages: msgs("Unknown Series")}, "Unknown Series"},
+		{"inside downloadInfo", ManualInteractionPayload{DownloadInfo: ManualDLInfo{StatusMessages: msgs("Cannot import")}}, "Cannot import"},
+		{"top level first", ManualInteractionPayload{
 			DownloadStatusMessages: msgs("Unknown Series"),
 			DownloadInfo:           ManualDLInfo{StatusMessages: msgs("Cannot import")},
-		}, "Cannot import", "Unknown Series"},
-		{"first top-level message with text", ManualInteractionPayload{DownloadStatusMessages: []ManualDLStatusMsg{
-			{Title: "a.mkv"}, {Title: "b.mkv", Messages: []string{" ", "Not a sample"}},
-		}}, "", "Not a sample"},
-		{"none", ManualInteractionPayload{DownloadStatusMessages: msgs()}, "", ""},
+		}, "Unknown Series"},
+		{"first message with text", ManualInteractionPayload{DownloadStatusMessages: []ManualDLStatusMsg{
+			{Title: "a.mkv"}, {Title: "b.mkv", Messages: []string{" ", " Not a sample "}},
+		}}, "Not a sample"},
+		{"none", ManualInteractionPayload{DownloadStatusMessages: msgs()}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := manualInteractionReason(&tc.p); got != tc.wantReason {
-				t.Errorf("manualInteractionReason = %q, want %q", got, tc.wantReason)
-			}
-			if got := downloadStatusReason(&tc.p); got != tc.wantMedia {
-				t.Errorf("downloadStatusReason = %q, want %q", got, tc.wantMedia)
+			if got := manualInteractionReason(&tc.p); got != tc.want {
+				t.Errorf("reason = %q, want %q", got, tc.want)
 			}
 		})
 	}
 }
 
-// A tracked card flips to Needs attention and keeps its series or movie line:
-// the reason Radarr and Sonarr send in downloadStatusMessages goes only into
-// the push.
-func TestManualInteractionCardKeepsItsLine(t *testing.T) {
+// A tracked card flips to Needs attention with the reason Radarr and Sonarr
+// send, cut to 100 characters; without one it keeps its series or movie line.
+func TestManualInteractionCard(t *testing.T) {
+	const (
+		sonarrLine = "Breaking Bad - S02E05" + text.SepDot + "HDTV-1080p"
+		radarrLine = "Radarr" + text.SepDot + "Inception (2010)" + text.SepDot + "Bluray-1080p"
+		longReason = "Found matching series via grab history, but release was matched to series by ID. Automatic import is not possible."
+	)
+	noReasonSonarr := `{"eventType":"ManualInteractionRequired","downloadId":"SABnzbd_nzo_abc123",
+		"series":{"id":1,"title":"Breaking Bad","tvdbId":81189},
+		"episodes":[{"id":67,"episodeNumber":5,"seasonNumber":2}],
+		"downloadInfo":{"quality":"HDTV-1080p","title":"Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP"},
+		"downloadStatusMessages":[]}`
+	noReasonRadarr := `{"eventType":"ManualInteractionRequired","downloadId":"SABnzbd_nzo_abc123",
+		"movie":{"id":1,"title":"Inception","year":2010,"tmdbId":27205},
+		"downloadInfo":{"quality":"Bluray-1080p","title":"Inception.2010.1080p.BluRay.x264-SPARKS"}}`
+	longSonarr := `{"eventType":"ManualInteractionRequired","downloadId":"SABnzbd_nzo_abc123",
+		"series":{"id":1,"title":"Breaking Bad","tvdbId":81189},
+		"episodes":[{"id":67,"episodeNumber":5,"seasonNumber":2}],
+		"downloadInfo":{"quality":"HDTV-1080p","title":"Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP"},
+		"downloadStatusMessages":[{"title":"x","messages":["` + longReason + `"]}]}`
 	for _, tc := range []struct {
-		route, grab, manual, want string
+		name, route, grab, manual, want string
 	}{
-		{"/sonarr", "sonarr/grab.json", "sonarr/manual_interaction_series.json", "Breaking Bad - S02E05" + text.SepDot + "HDTV-1080p"},
-		{"/radarr", "radarr/grab.json", "radarr/manual_interaction_movie.json", "Radarr" + text.SepDot + "Inception (2010)" + text.SepDot + "Bluray-1080p"},
+		{
+			"sonarr with a reason", "/sonarr", "sonarr/grab.json", fixture(t, "sonarr/manual_interaction_series.json"),
+			"No files found are eligible for import in /downloads/Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP",
+		},
+		{
+			"radarr with a reason", "/radarr", "radarr/grab.json", fixture(t, "radarr/manual_interaction_movie.json"),
+			"No files found are eligible for import in /downloads/Inception.2010.1080p.BluRay.x264-SPARKS",
+		},
+		{"sonarr without a reason", "/sonarr", "sonarr/grab.json", noReasonSonarr, sonarrLine},
+		{"radarr without a reason", "/radarr", "radarr/grab.json", noReasonRadarr, radarrLine},
+		{
+			"a long reason is cut", "/sonarr", "sonarr/grab.json", longSonarr,
+			"Found matching series via grab history, but release was matched to series by ID. Automatic import...",
+		},
 	} {
-		t.Run(tc.manual, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			mux, _, calls, mu := newHandler(t, testConfig())
-			for _, f := range []string{tc.grab, tc.manual} {
-				if w := sendRaw(t, mux, tc.route, fixture(t, f)); w.Code != http.StatusOK {
-					t.Fatalf("%s: %d %s", f, w.Code, w.Body.String())
+			for _, payload := range []string{fixture(t, tc.grab), tc.manual} {
+				if w := sendRaw(t, mux, tc.route, payload); w.Code != http.StatusOK {
+					t.Fatalf("POST %s: %d %s", tc.route, w.Code, w.Body.String())
 				}
 			}
-			got := testutil.LastActivityUpdate(t, testutil.GetCalls(calls, mu))
-			if want := manualInteractionUpdate(tc.want).Content; !reflect.DeepEqual(got, want) {
+			var last *testutil.APICall
+			for _, c := range testutil.GetCalls(calls, mu) {
+				if c.Method == http.MethodPatch {
+					last = &c
+				}
+			}
+			if last == nil {
+				t.Fatal("no activity update")
+			}
+			var got pushward.UpdateRequest
+			testutil.UnmarshalBody(t, last.Body, &got)
+			if want := manualInteractionUpdate(tc.want); !reflect.DeepEqual(got, want) {
 				t.Errorf("card\n got %+v\nwant %+v", got, want)
 			}
 		})

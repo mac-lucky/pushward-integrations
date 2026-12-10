@@ -31,7 +31,8 @@ type ManualInteractionPayload struct {
 	Series       *SonarrSeries   `json:"series,omitempty"`
 	Episodes     []SonarrEpisode `json:"episodes,omitempty"`
 	// DownloadStatusMessages is where Radarr and Sonarr put the reason the
-	// import stopped. Only the push on the media's thread reads it.
+	// import stopped. DownloadInfo.StatusMessages is the older guess at that
+	// shape, still read when this is empty.
 	DownloadStatusMessages []ManualDLStatusMsg `json:"downloadStatusMessages,omitempty"`
 }
 
