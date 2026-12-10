@@ -382,3 +382,44 @@ func TestStarrAppPushesKeepTheirThreads(t *testing.T) {
 		})
 	}
 }
+
+func TestManualInteractionReason(t *testing.T) {
+	msgs := func(m ...string) []ManualDLStatusMsg { return []ManualDLStatusMsg{{Title: "t", Messages: m}} }
+	for _, tc := range []struct {
+		name string
+		p    ManualInteractionPayload
+		want string
+	}{
+		{"top level, as Radarr and Sonarr send it", ManualInteractionPayload{DownloadStatusMessages: msgs("Unknown Series")}, "Unknown Series"},
+		{"inside downloadInfo", ManualInteractionPayload{DownloadInfo: ManualDLInfo{StatusMessages: msgs("Cannot import")}}, "Cannot import"},
+		{"top level first", ManualInteractionPayload{
+			DownloadStatusMessages: msgs("Unknown Series"),
+			DownloadInfo:           ManualDLInfo{StatusMessages: msgs("Cannot import")},
+		}, "Unknown Series"},
+		{"first message with text", ManualInteractionPayload{DownloadStatusMessages: []ManualDLStatusMsg{
+			{Title: "a.mkv"}, {Title: "b.mkv", Messages: []string{" ", "Not a sample"}},
+		}}, "Not a sample"},
+		{"none", ManualInteractionPayload{DownloadStatusMessages: msgs()}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := manualInteractionReason(&tc.p); got != tc.want {
+				t.Errorf("reason = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The tracked card of a download flips to Needs attention with the reason
+// Sonarr sends at the payload's top level.
+func TestSonarrManualInteractionCardShowsReason(t *testing.T) {
+	mux, _, calls, mu := newHandler(t, testConfig())
+	for _, f := range []string{"sonarr/grab.json", "sonarr/manual_interaction_series.json"} {
+		if w := sendSonarr(t, mux, fixture(t, f)); w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", f, w.Code, w.Body.String())
+		}
+	}
+	got := testutil.LastActivityUpdate(t, testutil.GetCalls(calls, mu))
+	if got.State != "Needs attention" || got.Subtitle != "No files found are eligible for import in /downloads/Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP" {
+		t.Errorf("card = %q / %q, want Needs attention with the reason", got.State, got.Subtitle)
+	}
+}

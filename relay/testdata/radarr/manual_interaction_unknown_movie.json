@@ -3,15 +3,17 @@
   "instanceName": "Radarr",
   "downloadInfo": {
     "quality": "WEBDL-2160p",
+    "qualityVersion": 1,
     "title": "Some.Unmatched.Movie.2024.2160p.WEB-DL.DDP5.1.H265-GROUP",
-    "status": "Warning",
-    "statusMessages": [
-      {
-        "title": "Some.Unmatched.Movie.2024.2160p.WEB-DL.DDP5.1.H265-GROUP",
-        "messages": ["Unknown Movie"]
-      }
-    ]
+    "size": 1500000000
   },
+  "downloadStatus": "Warning",
+  "downloadStatusMessages": [
+    {
+      "title": "Some.Unmatched.Movie.2024.2160p.WEB-DL.DDP5.1.H265-GROUP",
+      "messages": ["Unknown Movie"]
+    }
+  ],
   "downloadClient": "SABnzbd",
   "downloadClientType": "Sabnzbd",
   "downloadId": "SABnzbd_nzo_def456"

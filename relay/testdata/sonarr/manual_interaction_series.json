@@ -32,15 +32,17 @@
   ],
   "downloadInfo": {
     "quality": "HDTV-1080p",
+    "qualityVersion": 1,
     "title": "Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP",
-    "status": "Warning",
-    "statusMessages": [
-      {
-        "title": "Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP",
-        "messages": ["No files found are eligible for import in /downloads/Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP"]
-      }
-    ]
+    "size": 1500000000
   },
+  "downloadStatus": "Warning",
+  "downloadStatusMessages": [
+    {
+      "title": "Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP",
+      "messages": ["No files found are eligible for import in /downloads/Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP"]
+    }
+  ],
   "downloadClient": "SABnzbd",
   "downloadClientType": "Sabnzbd",
   "downloadId": "SABnzbd_nzo_abc123"

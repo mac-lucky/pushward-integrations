@@ -23,15 +23,17 @@
   },
   "downloadInfo": {
     "quality": "Bluray-1080p",
+    "qualityVersion": 1,
     "title": "Inception.2010.1080p.BluRay.x264-SPARKS",
-    "status": "Warning",
-    "statusMessages": [
-      {
-        "title": "Inception.2010.1080p.BluRay.x264-SPARKS",
-        "messages": ["No files found are eligible for import in /downloads/Inception.2010.1080p.BluRay.x264-SPARKS"]
-      }
-    ]
+    "size": 1500000000
   },
+  "downloadStatus": "Warning",
+  "downloadStatusMessages": [
+    {
+      "title": "Inception.2010.1080p.BluRay.x264-SPARKS",
+      "messages": ["No files found are eligible for import in /downloads/Inception.2010.1080p.BluRay.x264-SPARKS"]
+    }
+  ],
   "downloadClient": "SABnzbd",
   "downloadClientType": "Sabnzbd",
   "downloadId": "SABnzbd_nzo_abc123"

@@ -30,6 +30,10 @@ type ManualInteractionPayload struct {
 	Movie        *RadarrMovie    `json:"movie,omitempty"`
 	Series       *SonarrSeries   `json:"series,omitempty"`
 	Episodes     []SonarrEpisode `json:"episodes,omitempty"`
+	// DownloadStatusMessages is where Radarr and Sonarr put the reason the
+	// import stopped. DownloadInfo.StatusMessages is the older guess at that
+	// shape, still read when this is empty.
+	DownloadStatusMessages []ManualDLStatusMsg `json:"downloadStatusMessages,omitempty"`
 }
 
 // ManualDLInfo contains download details for manual interaction events.

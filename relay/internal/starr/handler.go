@@ -353,8 +353,14 @@ func (h *Handler) retractManualInteraction(ctx context.Context, userKey string, 
 // manualInteractionReason returns the human-readable failure reason from the
 // webhook payload, or "" when the payload carries no status message.
 func manualInteractionReason(p *ManualInteractionPayload) string {
-	if len(p.DownloadInfo.StatusMessages) > 0 && len(p.DownloadInfo.StatusMessages[0].Messages) > 0 {
-		return p.DownloadInfo.StatusMessages[0].Messages[0]
+	for _, msgs := range [][]ManualDLStatusMsg{p.DownloadStatusMessages, p.DownloadInfo.StatusMessages} {
+		for _, m := range msgs {
+			for _, s := range m.Messages {
+				if s = strings.TrimSpace(s); s != "" {
+					return s
+				}
+			}
+		}
 	}
 	return ""
 }

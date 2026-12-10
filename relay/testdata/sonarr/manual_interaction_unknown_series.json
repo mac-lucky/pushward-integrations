@@ -3,15 +3,17 @@
   "instanceName": "Sonarr",
   "downloadInfo": {
     "quality": "WEBDL-1080p",
+    "qualityVersion": 1,
     "title": "Some.Unmatched.Show.S01E01.1080p.WEB-DL.H264-GROUP",
-    "status": "Warning",
-    "statusMessages": [
-      {
-        "title": "Some.Unmatched.Show.S01E01.1080p.WEB-DL.H264-GROUP",
-        "messages": ["Unknown Series"]
-      }
-    ]
+    "size": 1500000000
   },
+  "downloadStatus": "Warning",
+  "downloadStatusMessages": [
+    {
+      "title": "Some.Unmatched.Show.S01E01.1080p.WEB-DL.H264-GROUP",
+      "messages": ["Unknown Series"]
+    }
+  ],
   "downloadClient": "SABnzbd",
   "downloadClientType": "Sabnzbd",
   "downloadId": "SABnzbd_nzo_def456"
