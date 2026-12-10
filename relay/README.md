@@ -551,6 +551,7 @@ Receives Bazarr subtitle download notifications via Apprise. Sends a **push noti
 |---|---|
 | Route | `POST /bazarr` · Auth Basic |
 | CollapseID | `bazarr-<sha256(media)[:8]>` |
+| Thread | `bazarr-<media title>`, with the media title as `media_title` metadata so the apps head the group with it |
 
 | Action | Title | Subtitle | Body |
 |---|---|---|---|

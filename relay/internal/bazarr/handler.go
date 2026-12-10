@@ -99,6 +99,10 @@ func (h *Handler) handleSubtitle(ctx context.Context, userKey string, log *slog.
 		Level:      ov.LevelOr(pushward.LevelActive),
 		Source:     "bazarr",
 		Push:       pushward.BoolPtr(true),
+		// The apps head a thread's group with media_title; without it the
+		// group of a media took the newest push's title, the action and
+		// language, rather than the media's name.
+		Metadata: map[string]string{"media_title": text.TruncateHard(ev.media, 100)},
 	}
 
 	if err := h.clients.SendNotification(ctx, userKey, log, req); err != nil {
