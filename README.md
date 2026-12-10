@@ -244,7 +244,7 @@ docker build -f grafana/Dockerfile -t pushward-grafana .
 docker build --build-arg GO_VERSION=1.27.2 -f github/Dockerfile -t pushward-github .
 ```
 
-Each image builds from a `golang:<ver>-alpine` builder into an `alpine:3.24` runtime, statically (`CGO_ENABLED=0`), and runs as non-root UID 1000.
+Each image builds from a `golang:<ver>-alpine` builder into a `gcr.io/distroless/static-debian13` runtime (no shell or package manager), statically (`CGO_ENABLED=0`), and runs as non-root UID 1000.
 
 ## CI/CD & Releases
 

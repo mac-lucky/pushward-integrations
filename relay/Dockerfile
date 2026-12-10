@@ -14,22 +14,16 @@ COPY shared/ ./shared/
 COPY relay/ ./relay/
 RUN cd relay && CGO_ENABLED=0 go build -ldflags="-s -w" -o /pushward-relay ./cmd/pushward-relay
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+# The binary is static: the base only brings CA certificates and time zones.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 LABEL org.opencontainers.image.title="pushward-relay" \
       org.opencontainers.image.description="Multi-tenant webhook gateway for PushWard Live Activities" \
       org.opencontainers.image.source="https://github.com/mac-lucky/pushward-integrations"
 
-# apk upgrade first: the digest-pinned base can lag Alpine package fixes, and
-# upgrading at build picks them up without waiting for a base-image rebuild.
-# Stale openssl failed the CI grype gate on 2026-08-27.
-# PKG_REFRESH is new on every CI build, so this RUN never comes from the layer cache.
-ARG PKG_REFRESH
-RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && adduser -D -u 1000 appuser
-
 COPY --from=builder /pushward-relay /pushward-relay
 
-USER 1000
+USER 1000:1000
 
 EXPOSE 8090 9090
 
