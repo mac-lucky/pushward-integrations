@@ -553,6 +553,44 @@ func TestPairingRowsFollowEveryPush(t *testing.T) {
 	}
 }
 
+// Two notification groups of one alert name that fire on the same instance
+// (a policy grouped by a label other than instance) share the key the apps
+// file that instance under. A resolve in one group then answers the other
+// group's push as well: the apps can count the alert as resolved while the
+// other group still fires it, until that group's next repeat or change sends
+// its push again. The README names this case.
+func TestTwoGroupsOfOneNameOnOneInstance(t *testing.T) {
+	labels := func(i string) string {
+		host, mount, _ := strings.Cut(i, "/")
+		return `, "instance": "` + host + `", "mountpoint": "` + mount + `"`
+	}
+	webhook := func(groupKey string, alerts ...fa) string {
+		return strings.Replace(firingWebhookWith(labels, alerts...), `"{}:{}"`, `"`+groupKey+`"`, 1)
+	}
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerAt(t, srv.URL)
+	for i, step := range []struct {
+		payload string
+		want    map[string]int
+	}{
+		{webhook("a", fire("X", "h1/a"), fire("X", "h2/a")), map[string]int{"X": 1}},
+		{webhook("b", fire("X", "h1/b")), map[string]int{"X": 1}},
+		{webhook("a", resolve("X", "h1/a"), fire("X", "h2/a")), map[string]int{"X": 1}},
+		// h1/b still fires.
+		{webhook("a", resolve("X", "h2/a")), map[string]int{}},
+		// Its group's repeat sends it again.
+		{webhook("b", fire("X", "h1/b")), map[string]int{"X": 1}},
+		{webhook("b", resolve("X", "h1/b")), map[string]int{}},
+	} {
+		if w := postWith(t, h, "", step.payload); w.Code != http.StatusOK {
+			t.Fatalf("step %d: %d %s", i+1, w.Code, w.Body.String())
+		}
+		if _, firing := appsFiring(acktest.Notifications(t, testutil.GetCalls(calls, mu))); !maps.Equal(firing, step.want) {
+			t.Errorf("step %d: firing %v, want %v", i+1, firing, step.want)
+		}
+	}
+}
+
 // The row that answers a group's push from before is filed under the job
 // alone, and follows the push.
 func TestPairingRowForAGroupPushFromBefore(t *testing.T) {
