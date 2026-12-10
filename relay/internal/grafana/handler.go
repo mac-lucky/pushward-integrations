@@ -691,11 +691,14 @@ func (o openKeys) set(k *instanceKey) bool {
 }
 
 // carriedOver reads the alert name's last push when a relay from before the
-// open rows sent it (prev has no Keyed), as far as g names every alert that
+// open rows sent it (prev has no Keyed), as far as g lists the alerts that
 // push was about. A push about one alert named its instance, which goes into
 // open. A push about a group named the first of job, job_name and namespace
 // its alerts had in common, or nothing the apps could pair; that key is
-// returned, with one of those alerts, for a pairing row of its own.
+// returned, with one of those alerts, for a pairing row of its own. Grafana
+// lists a resolved alert in one webhook only, so those the push reported
+// resolved are mostly gone from g, and the alerts g still lists stand in for
+// them.
 func carriedOver(prev *alertGroupState, g *alertGroup, open openKeys) *instanceKey {
 	if prev == nil || prev.Keyed || len(prev.Firing) == 0 {
 		return nil
@@ -703,13 +706,14 @@ func carriedOver(prev *alertGroupState, g *alertGroup, open openKeys) *instanceK
 	all := slices.Concat(g.firing, g.resolved)
 	var pushed []alert
 	for _, fp := range slices.Concat(prev.Firing, prev.Resolved) {
-		i := slices.IndexFunc(all, func(a alert) bool { return a.Fingerprint == fp })
-		if i < 0 {
-			return nil
+		if i := slices.IndexFunc(all, func(a alert) bool { return a.Fingerprint == fp }); i >= 0 {
+			pushed = append(pushed, all[i])
 		}
-		pushed = append(pushed, all[i])
 	}
-	if len(pushed) == 1 {
+	if len(pushed) == 0 {
+		return nil
+	}
+	if len(prev.Firing)+len(prev.Resolved) == 1 {
 		if label, value := keyOf(pushed[0]); value != "" {
 			open.set(&instanceKey{label: label, value: value, firing: true})
 		}

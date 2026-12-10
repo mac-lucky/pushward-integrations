@@ -356,6 +356,12 @@ var (
 		"firing_count": "2", "resolved_count": "0", "alertname": "X", "job": "node",
 		"a": "Firing · X on a", "b": "Firing · X on b",
 	}}
+	// groupResolvedBefore reported a resolved, which Grafana lists in that
+	// one webhook only.
+	groupResolvedBefore = pushward.SendNotificationRequest{Title: "X", Body: "X · b, c", Metadata: map[string]string{
+		"firing_count": "2", "resolved_count": "1", "alertname": "X", "job": "node",
+		"b": "Firing · X on b", "c": "Firing · X on c", "a": "Resolved · X on a",
+	}}
 )
 
 // storeWithLast is a store holding the record the relay before wrote of the
@@ -390,6 +396,19 @@ func TestAppsCountAlertsFiringAcrossTheUpdate(t *testing.T) {
 		}},
 		{"a group that resolves at once", groupBefore, []string{"X-a", "X-b"}, nil, []firingStep{
 			{[]fa{resolve("X", "a"), resolve("X", "b")}, map[string]int{}},
+		}},
+		{"a group that grows", groupBefore, []string{"X-a", "X-b"}, nil, []firingStep{
+			{[]fa{fire("X", "a"), fire("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+			{[]fa{resolve("X", "a"), resolve("X", "b"), resolve("X", "c")}, map[string]int{}},
+		}},
+		// Grafana does not list a again, so the push before is known by the
+		// alerts it had firing.
+		{"a group whose resolved alert is not listed again", groupResolvedBefore, []string{"X-b", "X-c"}, []string{"X-a"}, []firingStep{
+			{[]fa{resolve("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+			{[]fa{resolve("X", "c")}, map[string]int{}},
+		}},
+		{"a group whose resolved alert is not listed again resolves at once", groupResolvedBefore, []string{"X-b", "X-c"}, []string{"X-a"}, []firingStep{
+			{[]fa{resolve("X", "b"), resolve("X", "c")}, map[string]int{}},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
