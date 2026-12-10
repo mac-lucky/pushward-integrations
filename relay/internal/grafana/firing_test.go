@@ -531,6 +531,46 @@ func TestPushesGoAheadOfEveryPairingRow(t *testing.T) {
 	}
 }
 
+// The rows and the record of which instance a push named wait for the
+// webhook's later pushes, and Grafana may hang up meanwhile, here on Y's push.
+// They go out all the same: Grafana's retry repeats pushes already sent, which
+// the relay skips, so nothing else would send them.
+func TestPairingOutlivesTheCaller(t *testing.T) {
+	store := ctxStore{state.NewMemoryStore()}
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	if w := postWith(t, handlerWith(t, srv.URL, store), "", firingWebhook(fire("X", "a"), fire("X", "b"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	refused := handlerWith(t, refusingServer(t, srv.URL, func(n pushward.SendNotificationRequest) bool {
+		if n.Title != "Y" {
+			return false
+		}
+		hangUp()
+		return true
+	}).URL, store)
+	postWith(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refused.ServeHTTP(w, r.WithContext(ctx))
+	}), "", firingWebhook(resolve("X", "a"), fire("X", "b"), fire("Y", "c")))
+
+	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+	if len(ns) != 3 || isPush(ns[2]) || ns[2].Metadata["instance"] != "a" {
+		t.Fatalf("notifications = %+v, want the group, its next push and a's row", ns)
+	}
+	if _, firing := appsFiring(ns); !maps.Equal(firing, map[string]int{"X": 1}) {
+		t.Errorf("firing %v, want b alone", firing)
+	}
+	rows, err := store.GetGroup(context.Background(), "grafana", testKey, text.SlugHash("grafana", "X", 6))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var open []string
+	if err := json.Unmarshal(rows[openSub], &open); err != nil || !slices.Equal(open, []string{openID("b")}) {
+		t.Errorf("open row %s (%v), want b alone", rows[openSub], err)
+	}
+}
+
 // The rows of every alert name follow the webhook's last push, in the order
 // of the names.
 func TestPairingRowsFollowEveryPush(t *testing.T) {

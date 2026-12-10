@@ -234,8 +234,9 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 	retract := ov.Retract()
 	// pairing sends each alert name's pairing rows once every push of the
 	// webhook went out, so near the end of the account's quota the rows of
-	// one name do not use up what a later name's push needs.
-	var pairing []func()
+	// one name do not use up what a later name's push needs. Each takes the
+	// context its rows go out on.
+	var pairing []func(context.Context)
 	for _, alertname := range groupOrder {
 		g := groups[alertname]
 
@@ -348,7 +349,7 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 				}
 				// Detached, as a send cut short by the caller leaving ends
 				// with its context already done.
-				wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedWriteTimeout)
 				h.setState(wctx, userKey, stateKey, lastSub, &failed, log)
 				cancel()
 			}
@@ -361,12 +362,16 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 		// fails sends none, so an instance the apps count as firing stays so
 		// until Grafana's retry.
 		if open != nil {
-			pairing = append(pairing, func() {
-				next := h.sendPairingRows(ctx, cl, log, g, keys, named, older, open)
+			pairing = append(pairing, func(rctx context.Context) {
+				next := h.sendPairingRows(rctx, cl, log, g, keys, named, older, open)
 				if !next.set(named) {
 					log.Warn("open keys capped, instance not recorded", "alertname", alertname, "cap", maxOpenKeys)
 				}
-				h.saveOpen(ctx, userKey, stateKey, open, next, log)
+				// A bound of its own, so rows that ran out of time still
+				// leave their instances recorded as firing.
+				wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedWriteTimeout)
+				h.saveOpen(wctx, userKey, stateKey, open, next, log)
+				cancel()
 			})
 		}
 
@@ -383,9 +388,14 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 			}
 		}
 	}
+	// Detached: Grafana may have hung up by now, say while a later name's
+	// push waited on retries, and its retry skips the pushes already sent,
+	// so nothing else would send their rows.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pairingTimeout)
 	for _, send := range pairing {
-		send()
+		send(rctx)
 	}
+	cancel()
 
 	// The loop above keeps going after a failure, so apiErr holds the last one.
 	// Any of them being an upstream refusal of this caller's key means the rest
@@ -601,7 +611,17 @@ const (
 	maxPairingRows = 32
 	// maxOpenKeys caps the instances an open row lists.
 	maxOpenKeys = 256
+	// pairingTimeout bounds a webhook's pairing rows, which run detached
+	// from the caller. A row takes milliseconds, but one send can retry for
+	// 30s (the client pool's 20s retry budget plus a 10s request), and the
+	// rows of the names after it then fail. Their instances stay recorded as
+	// firing.
+	pairingTimeout = 30 * time.Second
 )
+
+// detachedWriteTimeout bounds a state write made after the caller may have
+// gone.
+const detachedWriteTimeout = 5 * time.Second
 
 // instanceKeyLabels are the labels the apps tell the instances of an alert
 // apart by, the first one set winning.
@@ -755,7 +775,8 @@ func (h *Handler) sendPairingRows(ctx context.Context, cl *pushward.Client, log 
 		req.Level = ov.LevelOr(req.Level)
 		if err := cl.SendNotification(ctx, req); err != nil {
 			log.Warn("failed to send pairing row", "alertname", g.alertname, "error", err)
-			return true
+			// Out of time, the rest would fail the same way.
+			return ctx.Err() == nil
 		}
 		delete(next, openID(value))
 		return true
