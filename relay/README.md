@@ -498,6 +498,7 @@ Receives Radarr and Sonarr webhooks. Tracks the download lifecycle from grab to 
 |---|---|
 | Route | `POST /radarr` / `POST /sonarr` · Template `steps` (downloads) · Auth Basic |
 | Slug | `radarr-movie-<tmdbId>` / `sonarr-series-<tvdbId>[-e-<episodeIds>]` (falls back to `<provider>-<downloadId>` when no TMDB/TVDB id is present, which lets retries of the same media collapse into one activity) |
+| Thread (push) | `media-movie-<tmdbId>` / `media-tv-<tvdbId>` for every push about a movie or series, with `media_title` / `series_title` metadata and the poster (`radarr` / `sonarr` when the id is missing); `<app>-health` for health; `radarr` / `sonarr` for application updates |
 
 Live Activity events (downloads):
 
@@ -514,6 +515,8 @@ Push notification events (no Live Activity, no template):
 |---|---|
 | `Health` | Warning / Critical · (health message) |
 | `HealthRestored` | Resolved · (health message) |
+
+`ManualInteractionRequired` also sends a push, card or no card. When the payload names the movie or series it goes on that media's thread with its title metadata and poster, next to the download's `Grab` and `Download`: subtitle `Inception (2010)` or `Breaking Bad - S02E05 · HDTV-1080p`, body `Import needs attention · <reason>`, and the release name on the next line unless the reason already contains it. An unmatched download names neither, so its push keeps the release name as subtitle and the reason as body, on the `radarr` / `sonarr` thread.
 
 Each health check type gets its own collapse id, `<app>-health-<type>` (`radarr-health-indexerstatuscheck`), so a fix of one issue no longer hides another one that is still live, and `HealthRestored` goes out under the same id and replaces that issue's alert. A `ManualInteractionRequired` push gets one id per download (`<app>-manual-interaction-<hash of downloadId>`), so a second title no longer replaces the first. With `?retract=1` a restored check and an imported download take the push back instead (see [Retracted alerts](#retracted-alerts-retract1)).
 

@@ -336,7 +336,7 @@ func (h *Handler) handleSonarrDownload(ctx context.Context, userKey string, log 
 // it into a "Needs attention" state. The activity stays ONGOING so a later
 // Grab (user picks another release) can update it back to "Grabbed".
 func (h *Handler) handleSonarrManualInteraction(ctx context.Context, userKey string, log *slog.Logger, p *ManualInteractionPayload) error {
-	if err := h.handleManualInteractionNotify(ctx, userKey, log, "sonarr", p); err != nil {
+	if err := h.handleManualInteractionNotify(ctx, userKey, log, "sonarr", p, sonarrManualInteractionMedia(p)); err != nil {
 		log.Error("manual interaction notify failed", "error", err)
 	}
 
@@ -365,6 +365,22 @@ func (h *Handler) handleSonarrManualInteraction(ctx context.Context, userKey str
 	}
 	log.Info("activity marked needs attention", "slug", slug)
 	return nil
+}
+
+// sonarrManualInteractionMedia gives a manual-interaction push the thread,
+// series line, metadata and poster the series' Grab and Download pushes carry.
+// Nil when the payload names no series.
+func sonarrManualInteractionMedia(p *ManualInteractionPayload) *mediaRef {
+	if p.Series == nil || p.Series.Title == "" {
+		return nil
+	}
+	s := *p.Series
+	return &mediaRef{
+		threadID: sonarrMediaThreadID(s),
+		subtitle: FormatSubtitle(s, p.Episodes, p.DownloadInfo.Quality),
+		meta:     sonarrSeriesMeta(s),
+		poster:   posterURL(s.Images),
+	}
 }
 
 func (h *Handler) handleSonarrRename(ctx context.Context, userKey string, log *slog.Logger, p *SonarrSeriesEventPayload) error {

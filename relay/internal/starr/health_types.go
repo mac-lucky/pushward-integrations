@@ -22,7 +22,7 @@ type HealthRestoredPayload struct {
 // Movie/Series/Episodes are optional and provider-specific: Radarr populates
 // Movie; Sonarr populates Series and Episodes. These are used to derive a
 // content-based activity key so the failed-download Live Activity can be
-// updated rather than orphaned.
+// updated rather than orphaned, and to put the push on the media's thread.
 type ManualInteractionPayload struct {
 	EventType    string          `json:"eventType"`
 	DownloadID   string          `json:"downloadId"`

@@ -66,6 +66,14 @@ func TestFixturesUnmarshal_Radarr(t *testing.T) {
 				if p.DownloadID == "" {
 					t.Error("expected non-empty downloadId")
 				}
+			case "ApplicationUpdate":
+				var p ApplicationUpdatePayload
+				if err := json.Unmarshal(data, &p); err != nil {
+					t.Errorf("unmarshal ApplicationUpdatePayload: %v", err)
+				}
+				if p.PreviousVersion == "" || p.NewVersion == "" {
+					t.Error("expected both versions")
+				}
 			default:
 				t.Errorf("unknown eventType %q", envelope.EventType)
 			}
@@ -130,6 +138,14 @@ func TestFixturesUnmarshal_Sonarr(t *testing.T) {
 				}
 				if p.DownloadID == "" {
 					t.Error("expected non-empty downloadId")
+				}
+			case "ApplicationUpdate":
+				var p ApplicationUpdatePayload
+				if err := json.Unmarshal(data, &p); err != nil {
+					t.Errorf("unmarshal ApplicationUpdatePayload: %v", err)
+				}
+				if p.PreviousVersion == "" || p.NewVersion == "" {
+					t.Error("expected both versions")
 				}
 			default:
 				t.Errorf("unknown eventType %q", envelope.EventType)

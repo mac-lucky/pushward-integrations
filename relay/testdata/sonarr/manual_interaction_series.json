@@ -1,0 +1,47 @@
+{
+  "eventType": "ManualInteractionRequired",
+  "instanceName": "Sonarr",
+  "series": {
+    "id": 1,
+    "title": "Breaking Bad",
+    "titleSlug": "breaking-bad",
+    "path": "/tv/Breaking Bad",
+    "tvdbId": 81189,
+    "type": "Standard",
+    "year": 2008,
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/1/banner.jpg",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/graphical/81189-g21.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/1/poster.jpg",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/posters/81189-10.jpg"
+      }
+    ]
+  },
+  "episodes": [
+    {
+      "id": 67,
+      "episodeNumber": 5,
+      "seasonNumber": 2,
+      "title": "Breakage"
+    }
+  ],
+  "downloadInfo": {
+    "quality": "HDTV-1080p",
+    "title": "Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP",
+    "status": "Warning",
+    "statusMessages": [
+      {
+        "title": "Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP",
+        "messages": ["No files found are eligible for import in /downloads/Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP"]
+      }
+    ]
+  },
+  "downloadClient": "SABnzbd",
+  "downloadClientType": "Sabnzbd",
+  "downloadId": "SABnzbd_nzo_abc123"
+}

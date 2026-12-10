@@ -360,7 +360,7 @@ func (h *Handler) handleRadarrDownload(ctx context.Context, userKey string, log 
 // (different downloadId, same tmdbId) will update the same slug back to
 // "Grabbed", and a successful Download will end it normally.
 func (h *Handler) handleRadarrManualInteraction(ctx context.Context, userKey string, log *slog.Logger, p *ManualInteractionPayload) error {
-	if err := h.handleManualInteractionNotify(ctx, userKey, log, "radarr", p); err != nil {
+	if err := h.handleManualInteractionNotify(ctx, userKey, log, "radarr", p, radarrManualInteractionMedia(p)); err != nil {
 		log.Error("manual interaction notify failed", "error", err)
 	}
 
@@ -389,6 +389,22 @@ func (h *Handler) handleRadarrManualInteraction(ctx context.Context, userKey str
 	}
 	log.Info("activity marked needs attention", "slug", slug)
 	return nil
+}
+
+// radarrManualInteractionMedia gives a manual-interaction push the thread,
+// movie title, metadata and poster the movie's Grab and Download pushes carry.
+// Nil when the payload names no movie.
+func radarrManualInteractionMedia(p *ManualInteractionPayload) *mediaRef {
+	if p.Movie == nil || p.Movie.Title == "" {
+		return nil
+	}
+	m := *p.Movie
+	return &mediaRef{
+		threadID: radarrMediaThreadID(m),
+		subtitle: movieTitle(m),
+		meta:     radarrMovieMeta(m),
+		poster:   posterURL(m.Images),
+	}
 }
 
 func (h *Handler) handleRadarrRename(ctx context.Context, userKey string, log *slog.Logger, p *RadarrMovieEventPayload) error {

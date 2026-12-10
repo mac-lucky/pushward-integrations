@@ -1,6 +1,7 @@
 package starr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -360,25 +361,58 @@ func manualInteractionReason(p *ManualInteractionPayload) string {
 
 const manualInteractionDefaultReason = "Import requires manual interaction"
 
+// mediaRef is what a push takes from the series or movie a webhook names: the
+// media's thread, the line that names it, the title metadata the apps head the
+// thread's group with, and the poster.
+type mediaRef struct {
+	threadID string
+	subtitle string
+	meta     map[string]string
+	poster   string
+}
+
+// manualInteractionBody leads with what happened, the way the media's other
+// events lead with "Grabbed" or "Imported", and keeps the reason and the
+// release in view. The release goes on its own line unless the reason already
+// names it, as Sonarr's "No files found are eligible for import in <path>" does.
+func manualInteractionBody(reason, release string) string {
+	body := "Import needs attention"
+	if reason != "" {
+		body += text.SepDot + reason
+	}
+	if release != "" && !strings.Contains(reason, release) {
+		body += "\n" + release
+	}
+	return body
+}
+
 // handleManualInteractionNotify sends a push notification when a download
 // needs manual import. Callers (Radarr/Sonarr wrappers) invoke this in
-// addition to updating any tracked Live Activity.
-func (h *Handler) handleManualInteractionNotify(ctx context.Context, userKey string, log *slog.Logger, provider string, p *ManualInteractionPayload) error {
-	body := manualInteractionReason(p)
-	if body == "" {
-		body = manualInteractionDefaultReason
-	}
+// addition to updating any tracked Live Activity. With media set the push goes
+// on that series' or movie's thread with its title and poster, so it stacks
+// with the media's other pushes; without it, on the provider's own thread.
+func (h *Handler) handleManualInteractionNotify(ctx context.Context, userKey string, log *slog.Logger, provider string, p *ManualInteractionPayload, media *mediaRef) error {
+	reason := manualInteractionReason(p)
 	id := manualInteractionCollapseID(provider, p.DownloadID)
-	if err := h.sendNotification(ctx, userKey, log, pushward.SendNotificationRequest{
+	req := pushward.SendNotificationRequest{
 		Title:      text.Capitalize(provider),
-		Subtitle:   text.Truncate(p.DownloadInfo.Title, 80),
-		Body:       body,
-		ThreadID:   provider,
 		CollapseID: id,
 		Level:      pushward.LevelActive,
 		Source:     provider,
 		Push:       pushward.BoolPtr(true),
-	}); err != nil {
+	}
+	if media != nil {
+		req.Subtitle = text.Truncate(media.subtitle, 100)
+		req.Body = manualInteractionBody(reason, p.DownloadInfo.Title)
+		req.ThreadID = media.threadID
+		req.Metadata = media.meta
+		req.Media = pushward.MediaImage(media.poster)
+	} else {
+		req.Subtitle = text.Truncate(p.DownloadInfo.Title, 80)
+		req.Body = cmp.Or(reason, manualInteractionDefaultReason)
+		req.ThreadID = provider
+	}
+	if err := h.sendNotification(ctx, userKey, log, req); err != nil {
 		return err
 	}
 	// With ?retract=1 the download's import takes the push back.

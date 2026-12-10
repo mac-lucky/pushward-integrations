@@ -1,0 +1,8 @@
+{
+  "eventType": "ApplicationUpdate",
+  "instanceName": "Sonarr",
+  "applicationUrl": "",
+  "message": "Sonarr updated from 4.0.14.2939 to 4.0.15.2941",
+  "previousVersion": "4.0.14.2939",
+  "newVersion": "4.0.15.2941"
+}

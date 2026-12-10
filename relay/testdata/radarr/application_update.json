@@ -1,0 +1,8 @@
+{
+  "eventType": "ApplicationUpdate",
+  "instanceName": "Radarr",
+  "applicationUrl": "",
+  "message": "Radarr updated from 5.26.2.10099 to 5.27.5.10198",
+  "previousVersion": "5.26.2.10099",
+  "newVersion": "5.27.5.10198"
+}
