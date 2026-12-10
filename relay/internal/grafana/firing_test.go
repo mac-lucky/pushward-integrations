@@ -1,0 +1,537 @@
+package grafana
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/mac-lucky/pushward-integrations/relay/internal/ack/acktest"
+	"github.com/mac-lucky/pushward-integrations/relay/internal/state"
+	"github.com/mac-lucky/pushward-integrations/shared/pushward"
+	"github.com/mac-lucky/pushward-integrations/shared/testutil"
+	"github.com/mac-lucky/pushward-integrations/shared/text"
+)
+
+// appsFiring replays what the released PushWard apps (iOS 1.36.0, Android
+// 1.10.0) show for a source, given every notification it got, oldest first. A
+// retract leaves a notification in their history, so it changes nothing here.
+// The source is listed as alerts when its newest notification names an alert;
+// then the newest notification per alert name and instance counts as firing
+// unless its body starts with "Resolved" and the dot separator. The instance
+// is the first of instance, pod, job, job_name, container, service and
+// namespace that is set, else the fingerprint, else the notification itself.
+// Notifications without an alert name count too, under the name "". firing
+// counts the instances that fire per alert name.
+func appsFiring(ns []pushward.SendNotificationRequest) (alerts bool, firing map[string]int) {
+	if len(ns) == 0 {
+		return false, nil
+	}
+	if _, alerts = appsAlertName(ns[len(ns)-1]); !alerts {
+		return false, nil
+	}
+	newest := map[appsKey]pushward.SendNotificationRequest{}
+	for i, n := range ns {
+		newest[appsKeyOf(i, n)] = n
+	}
+	firing = map[string]int{}
+	for k, n := range newest {
+		if appsCountFiring(n) {
+			firing[k.alert]++
+		}
+	}
+	return true, firing
+}
+
+// appsKey is what the apps keep the newest notification of.
+type appsKey struct{ alert, instance string }
+
+func appsAlertName(n pushward.SendNotificationRequest) (string, bool) {
+	for _, k := range []string{"alert_name", "alertname"} {
+		if v, ok := n.Metadata[k]; ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// appsKeyOf is the key of n, the i-th notification of the source.
+func appsKeyOf(i int, n pushward.SendNotificationRequest) appsKey {
+	name, _ := appsAlertName(n)
+	k := appsKey{alert: name, instance: fmt.Sprintf("unknown-%d", i)}
+	if fp, ok := n.Metadata["fingerprint"]; ok {
+		k.instance = fp
+	}
+	for _, l := range []string{"instance", "pod", "job", "job_name", "container", "service", "namespace"} {
+		if v := n.Metadata[l]; v != "" {
+			k.instance = v
+			break
+		}
+	}
+	return k
+}
+
+func appsCountFiring(n pushward.SendNotificationRequest) bool {
+	return !strings.HasPrefix(n.Body, "Resolved · ")
+}
+
+// answersFiring reports whether ns[j] is resolved and the newest notification
+// before it under its key counts as firing.
+func answersFiring(ns []pushward.SendNotificationRequest, j int) bool {
+	if appsCountFiring(ns[j]) {
+		return false
+	}
+	k := appsKeyOf(j, ns[j])
+	for i := j - 1; i >= 0; i-- {
+		if appsKeyOf(i, ns[i]) == k {
+			return appsCountFiring(ns[i])
+		}
+	}
+	return false
+}
+
+func TestAppsFiringReplaysTheAppsRule(t *testing.T) {
+	n := func(body string, meta map[string]string) pushward.SendNotificationRequest {
+		return pushward.SendNotificationRequest{Body: body, Metadata: meta}
+	}
+	tests := []struct {
+		name   string
+		ns     []pushward.SendNotificationRequest
+		alerts bool
+		want   map[string]int
+	}{
+		{"no alert name on the newest", []pushward.SendNotificationRequest{
+			n("x", map[string]string{"alertname": "A", "instance": "a"}), n("y", nil),
+		}, false, nil},
+		{"newest per name and instance", []pushward.SendNotificationRequest{
+			n("x", map[string]string{"alertname": "A", "instance": "a"}),
+			n("Resolved · x", map[string]string{"alertname": "A", "instance": "a"}),
+			n("x", map[string]string{"alertname": "A", "instance": "b"}),
+			n("x", map[string]string{"alertname": "B", "instance": "b"}),
+		}, true, map[string]int{"A": 1, "B": 1}},
+		{"instance before job, fingerprint last", []pushward.SendNotificationRequest{
+			n("x", map[string]string{"alertname": "A", "job": "j", "instance": "a"}),
+			n("Resolved · x", map[string]string{"alertname": "A", "job": "j"}),
+			n("x", map[string]string{"alertname": "A", "fingerprint": "f"}),
+			n("Resolved · x", map[string]string{"alertname": "A", "fingerprint": "f"}),
+		}, true, map[string]int{"A": 1}},
+		{"without any key each counts alone", []pushward.SendNotificationRequest{
+			n("x", map[string]string{"alertname": "A"}),
+			n("Resolved · x", map[string]string{"alertname": "A"}),
+		}, true, map[string]int{"A": 1}},
+		{"resolved needs the separator", []pushward.SendNotificationRequest{
+			n("Resolved", map[string]string{"alertname": "A", "instance": "a"}),
+		}, true, map[string]int{"A": 1}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			alerts, firing := appsFiring(tc.ns)
+			if alerts != tc.alerts || !maps.Equal(firing, tc.want) {
+				t.Errorf("alerts %v firing %v, want %v %v", alerts, firing, tc.alerts, tc.want)
+			}
+		})
+	}
+}
+
+// fa is one alert of a test webhook: its name, instance and status. Its
+// fingerprint is name-instance.
+type fa struct{ name, instance, status string }
+
+// labelSets are the labels the test alerts carry besides alertname, given
+// the instance: what the apps can tell the instances of an alert apart by.
+// Before this relay named an instance in a group's push, the push about a
+// group was filed under the job its alerts shared, and with none under a key
+// of its own.
+var labelSets = []struct {
+	name   string
+	labels func(instance string) string
+}{
+	{"instance and job", func(i string) string { return `, "instance": "` + i + `", "job": "node"` }},
+	{"instance", func(i string) string { return `, "instance": "` + i + `"` }},
+	{"fingerprint", func(string) string { return "" }},
+	{"one job", func(string) string { return `, "job": "node"` }},
+}
+
+// firingWebhook is a webhook of alerts with an instance and the job node.
+func firingWebhook(alerts ...fa) string { return firingWebhookWith(labelSets[0].labels, alerts...) }
+
+func firingWebhookWith(labels func(string) string, alerts ...fa) string {
+	parts := make([]string, len(alerts))
+	for i, a := range alerts {
+		parts[i] = `{"status": "` + a.status + `", "labels": {"alertname": "` + a.name + `"` + labels(a.instance) +
+			`}, "annotations": {"summary": "` + a.name + ` on ` + a.instance + `"}, "fingerprint": "` + a.name + "-" + a.instance + `"}`
+	}
+	return `{"groupKey": "{}:{}", "alerts": [` + strings.Join(parts, ",") + `]}`
+}
+
+func fire(name, instance string) fa    { return fa{name, instance, "firing"} }
+func resolve(name, instance string) fa { return fa{name, instance, "resolved"} }
+
+type firingStep struct {
+	alerts []fa
+	// want is what the apps count firing per alert name afterwards, with the
+	// relay's pushes carrying the alert name.
+	want map[string]int
+}
+
+// firingSequences are webhooks as a Grafana notification group sends them:
+// every alert of the group that fires, and those that resolved since the
+// last one.
+var firingSequences = []struct {
+	name  string
+	steps []firingStep
+}{
+	{"one alert fires and resolves", []firingStep{
+		{[]fa{fire("X", "a")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a")}, map[string]int{}},
+	}},
+	{"a group fires and resolves in one webhook each", []firingStep{
+		{[]fa{fire("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a"), resolve("X", "b")}, map[string]int{}},
+	}},
+	{"resolves arrive one by one", []firingStep{
+		{[]fa{fire("X", "a"), fire("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a"), fire("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "c")}, map[string]int{}},
+	}},
+	{"resolved alerts listed again", []firingStep{
+		{[]fa{fire("X", "a"), fire("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a"), fire("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a"), resolve("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a"), resolve("X", "b"), resolve("X", "c")}, map[string]int{}},
+	}},
+	{"fired alone, resolves inside the group", []firingStep{
+		{[]fa{fire("X", "a")}, map[string]int{"X": 1}},
+		{[]fa{fire("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a"), resolve("X", "b")}, map[string]int{}},
+	}},
+	{"fired alone, resolves inside the group while another fires", []firingStep{
+		{[]fa{fire("X", "a")}, map[string]int{"X": 1}},
+		{[]fa{fire("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "b")}, map[string]int{}},
+	}},
+	{"fired inside the group, resolves alone", []firingStep{
+		{[]fa{fire("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{fire("X", "a"), resolve("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a")}, map[string]int{}},
+	}},
+	{"fired inside the group, the other resolves alone", []firingStep{
+		{[]fa{fire("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "b")}, map[string]int{}},
+	}},
+	{"the group shrinks", []firingStep{
+		{[]fa{fire("X", "a"), fire("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+		{[]fa{fire("X", "a"), fire("X", "b"), resolve("X", "c")}, map[string]int{"X": 1}},
+		{[]fa{fire("X", "a"), resolve("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a")}, map[string]int{}},
+	}},
+	{"the group grows", []firingStep{
+		{[]fa{fire("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{fire("X", "a"), fire("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a"), resolve("X", "b"), resolve("X", "c")}, map[string]int{}},
+	}},
+	{"the group grows after its first instance resolved", []firingStep{
+		{[]fa{fire("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
+		{[]fa{fire("X", "b"), fire("X", "c")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "b"), resolve("X", "c")}, map[string]int{}},
+	}},
+	{"one webhook mixes alert names", []firingStep{
+		{[]fa{fire("X", "a"), fire("Y", "c"), fire("X", "b")}, map[string]int{"X": 1, "Y": 1}},
+		{[]fa{resolve("X", "a"), fire("X", "b"), resolve("Y", "c")}, map[string]int{"X": 1}},
+		{[]fa{resolve("X", "b"), fire("Y", "c"), fire("Y", "d")}, map[string]int{"Y": 1}},
+		{[]fa{resolve("Y", "c"), resolve("Y", "d")}, map[string]int{}},
+	}},
+}
+
+// Nothing the relay sends leaves an alert counted as firing once it resolved.
+// With the alert name in the pushes the apps count an alert as firing while
+// any of its instances fires. With retract=1 the pushes leave the name out,
+// since a retracted push stays in the apps' history with its firing body, so
+// the apps never count them.
+func TestAppsCountGrafanaAlertsFiring(t *testing.T) {
+	for _, query := range []string{"", "retract=1"} {
+		for _, set := range labelSets {
+			for _, seq := range firingSequences {
+				t.Run(cmpOr(query, "plain")+"/"+set.name+"/"+seq.name, func(t *testing.T) {
+					testFiringSequence(t, query, set.labels, state.NewMemoryStore(), nil, seq.steps)
+				})
+			}
+		}
+	}
+}
+
+// testFiringSequence posts each step's webhook to a handler on store, whose
+// rows the relay wrote before along with the notifications in before, and
+// checks what the apps count after each step.
+func testFiringSequence(t *testing.T, query string, labels func(string) string, store *state.MemoryStore, before []pushward.SendNotificationRequest, steps []firingStep) {
+	t.Helper()
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerWith(t, srv.URL, store)
+	seen := 0
+	for i, step := range steps {
+		if w := postWith(t, h, query, firingWebhookWith(labels, step.alerts...)); w.Code != http.StatusOK {
+			t.Fatalf("step %d: %d %s", i+1, w.Code, w.Body.String())
+		}
+		ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+		var names []string
+		for _, a := range step.alerts {
+			if !slices.Contains(names, a.name) {
+				names = append(names, a.name)
+			}
+		}
+		banners := 0
+		for _, n := range ns[seen:] {
+			if n.Push == nil || *n.Push {
+				banners++
+			}
+		}
+		// Each step changes every alert name it holds: one push each, the
+		// only ones a device shows. With retract=1 the apps count nothing,
+		// so nothing is sent to pair.
+		if query == "" && banners != len(names) {
+			t.Errorf("step %d: %d pushes, want %d", i+1, banners, len(names))
+		}
+		if query != "" && banners != len(ns)-seen {
+			t.Errorf("step %d: %d notifications without a push", i+1, len(ns)-seen-banners)
+		}
+		// A notification without a push goes only to an instance the apps
+		// count as firing, which it resolves.
+		history := slices.Concat(before, ns)
+		for j := len(before) + seen; j < len(history); j++ {
+			if n := history[j]; n.Push != nil && !*n.Push && !answersFiring(history, j) {
+				t.Errorf("step %d: %q filed under %v answers nothing firing", i+1, n.Body, appsKeyOf(j, n))
+			}
+		}
+		seen = len(ns)
+
+		alerts, firing := appsFiring(history)
+		want := step.want
+		if query != "" {
+			want = nil
+		}
+		if alerts != (query == "") || !maps.Equal(firing, want) {
+			t.Errorf("step %d: apps show alerts %v, firing %v; want %v, %v", i+1, alerts, firing, query == "", want)
+		}
+	}
+	// Every sequence ends with everything resolved, which leaves nothing to
+	// pair later.
+	for _, r := range store.Rows() {
+		if r.SubKey == "open" {
+			t.Errorf("open row %s left: %s", r.Key, r.Value)
+		}
+	}
+}
+
+func cmpOr(s, fallback string) string {
+	if s == "" {
+		return fallback
+	}
+	return s
+}
+
+// The notification a resolved instance gets so the apps stop counting it is
+// the resolved push its own webhook would have sent, without the push.
+func TestPairingRowIsTheResolvedPushWithoutAPush(t *testing.T) {
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerAt(t, srv.URL)
+	for _, payload := range []string{
+		firingWebhook(fire("X", "a"), fire("X", "b")),
+		firingWebhook(resolve("X", "a"), fire("X", "b")),
+	} {
+		if w := postWith(t, h, "", payload); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+	}
+	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+	if len(ns) != 3 {
+		t.Fatalf("%d notifications, want the group, a's row and the group again", len(ns))
+	}
+
+	srv2, calls2, mu2 := testutil.MockPushWardServer(t)
+	if w := postWith(t, handlerAt(t, srv2.URL), "", firingWebhook(resolve("X", "a"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	want := acktest.Notifications(t, testutil.GetCalls(calls2, mu2))[0]
+	want.Push = pushward.BoolPtr(false)
+	assertSameRequest(t, ns[1], want)
+
+	if ns[2].Push == nil || !*ns[2].Push || ns[2].Metadata["instance"] != "b" {
+		t.Errorf("last = %+v, want the group's push, filed under b", ns[2])
+	}
+}
+
+func assertSameRequest(t *testing.T, got, want pushward.SendNotificationRequest) {
+	t.Helper()
+	g, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(g) != string(w) {
+		t.Errorf("notification\n got %s\nwant %s", g, w)
+	}
+}
+
+// A webhook sends at most 32 pairing rows per alert name; the instances past
+// that stay counted as firing.
+func TestPairingRowsCapped(t *testing.T) {
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerAt(t, srv.URL)
+	var resolved []fa
+	for i := range 40 {
+		inst := fmt.Sprintf("i%02d", i)
+		// One group per instance first, as a policy grouped by instance sends.
+		payload := strings.Replace(firingWebhook(fire("X", inst)), `"{}:{}"`, `"`+inst+`"`, 1)
+		if w := postWith(t, h, "", payload); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		resolved = append(resolved, resolve("X", inst))
+	}
+	before := len(acktest.Notifications(t, testutil.GetCalls(calls, mu)))
+	if w := postWith(t, h, "", firingWebhook(resolved...)); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+	silent := 0
+	for _, n := range ns[before:] {
+		if n.Push != nil && !*n.Push {
+			silent++
+		}
+	}
+	const capped = 32 // the README names it
+	if silent != capped || len(ns)-before != capped+1 {
+		t.Errorf("%d notifications, %d without a push; want the push and %d rows", len(ns)-before, silent, capped)
+	}
+	if _, firing := appsFiring(ns); firing["X"] != 40-1-capped {
+		t.Errorf("firing %v, want %d instances left", firing, 40-1-capped)
+	}
+}
+
+// Grafana's repeats keep the record of which instance a group's push named
+// alive while the group fires, though they send nothing.
+func TestPairingSurvivesTheStaleTimeoutThroughRepeats(t *testing.T) {
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	store := &agingStore{MemoryStore: state.NewMemoryStore(), written: map[string]bool{}}
+	h := handlerWith(t, srv.URL, store)
+	post := func(payload string) {
+		t.Helper()
+		if w := postWith(t, h, "", payload); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+	}
+	post(firingWebhook(fire("X", "b")))
+	group := firingWebhook(fire("X", "a"), fire("X", "b"))
+	post(group)
+	store.age(t)
+	post(group) // a repeat: deduped
+	store.age(t)
+	post(firingWebhook(resolve("X", "a"), resolve("X", "b")))
+	if _, firing := appsFiring(acktest.Notifications(t, testutil.GetCalls(calls, mu))); len(firing) != 0 {
+		t.Errorf("firing %v after everything resolved", firing)
+	}
+}
+
+// The push about one alert keeps every field it had; with retract=1 it only
+// leaves the alert name out.
+func TestSingleAlertPushUnchanged(t *testing.T) {
+	alert := func(status string) string {
+		return `{"alerts": [{"status": "` + status + `",
+			"labels": {"alertname": "DiskFull", "severity": "critical", "instance": "nas-01", "job": "node", "mountpoint": "/data"},
+			"annotations": {"summary": "Disk 93% full", "runbook_url": "https://runbooks.example.com/disk"},
+			"startsAt": "2026-02-18T10:30:00+01:00", "fingerprint": "f1",
+			"generatorURL": "https://grafana.example.com/alerting/grafana/abc/view",
+			"silenceURL": "https://grafana.example.com/alerting/silence/new?alertmanager=grafana",
+			"dashboardURL": "https://grafana.example.com/d/abc",
+			"imageURL": "https://grafana.example.com/render/abc.png",
+			"values": {"A": 93.5}}]}`
+	}
+	meta := func(retract bool) map[string]string {
+		m := map[string]string{
+			"alertname": "DiskFull", "severity": "critical", "instance": "nas-01", "job": "node",
+			"fingerprint": "f1", "annotation_summary": "Disk 93% full",
+			"annotation_runbook_url": "https://runbooks.example.com/disk",
+			"starts_at":              "2026-02-18T09:30:00Z",
+			"silence_url":            "https://grafana.example.com/alerting/silence/new?alertmanager=grafana",
+			"generator_url":          "https://grafana.example.com/alerting/grafana/abc/view",
+			"values":                 "A = 93.5",
+		}
+		if retract {
+			delete(m, "alertname")
+		}
+		return m
+	}
+	collapse := text.SlugHash("grafana", "DiskFull", 6)
+	firing := func(retract bool) pushward.SendNotificationRequest {
+		return pushward.SendNotificationRequest{
+			Title: "DiskFull", Subtitle: "Grafana · nas-01", Body: "Disk 93% full",
+			ThreadID: "grafana", CollapseID: collapse, Level: pushward.LevelActive, Source: "grafana", SourceDisplayName: "Grafana",
+			URL: "https://grafana.example.com/d/abc", Media: pushward.MediaImage("https://grafana.example.com/render/abc.png"),
+			Metadata: meta(retract), Push: pushward.BoolPtr(true),
+		}
+	}
+	resolved := func(retract bool) pushward.SendNotificationRequest {
+		r := firing(retract)
+		r.Body, r.Level = "Resolved · DiskFull · Disk 93% full", pushward.LevelPassive
+		return r
+	}
+	for _, tc := range []struct {
+		query string
+		// zero devices reached makes the retract send the Resolved as well
+		retractDevices int
+		want           []pushward.SendNotificationRequest
+	}{
+		{"", 1, []pushward.SendNotificationRequest{firing(false), resolved(false)}},
+		{"retract=1", 0, []pushward.SendNotificationRequest{firing(true), resolved(true)}},
+	} {
+		t.Run(cmpOr(tc.query, "plain"), func(t *testing.T) {
+			srv, calls, mu := testutil.MockPushWardServerWith(t, testutil.MockOptions{RetractDevices: &tc.retractDevices})
+			h := handlerAt(t, srv.URL)
+			for _, status := range []string{"firing", "resolved"} {
+				if w := postWith(t, h, tc.query, alert(status)); w.Code != http.StatusOK {
+					t.Fatalf("%d %s", w.Code, w.Body.String())
+				}
+			}
+			ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+			if len(ns) != len(tc.want) {
+				t.Fatalf("%d notifications, want %d", len(ns), len(tc.want))
+			}
+			for i := range ns {
+				assertSameRequest(t, ns[i], tc.want[i])
+			}
+		})
+	}
+}
+
+// The push about a group keeps its banner and names the instance the apps
+// file it under, here the one that still fires.
+func TestGroupedPushNamesAnInstance(t *testing.T) {
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerAt(t, srv.URL)
+	if w := postWith(t, h, "", firingWebhook(resolve("X", "a"), fire("X", "b"), fire("X", "c"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+	if len(ns) != 1 {
+		t.Fatalf("%d notifications, want 1", len(ns))
+	}
+	assertSameRequest(t, ns[0], pushward.SendNotificationRequest{
+		Title: "X", Subtitle: "Grafana · 2 firing, 1 resolved", Body: "X · b, c",
+		ThreadID: "grafana", CollapseID: text.SlugHash("grafana", "X", 6), Level: pushward.LevelActive,
+		Source: "grafana", SourceDisplayName: "Grafana",
+		Metadata: map[string]string{
+			"firing_count": "2", "resolved_count": "1", "alertname": "X", "instance": "b", "job": "node",
+			"b": "Firing · X on b", "c": "Firing · X on c", "a": "Resolved · X on a",
+		},
+		Push: pushward.BoolPtr(true),
+	})
+}

@@ -248,6 +248,9 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 		ownSub := groupSub(input.Body.GroupKey)
 		var prev *alertGroupState
 		var tracked, elsewhere bool
+		// open is nil with ?retract=1, whose pushes the apps do not count, and
+		// when it could not be read.
+		var open openKeys
 		if ov.Retract() {
 			prev, tracked, elsewhere = h.loadName(ctx, userKey, stateKey, ownSub, g, log)
 			if firing {
@@ -256,13 +259,18 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 				h.updateState(ctx, userKey, stateKey, ownSub, currentState, log)
 			}
 		} else {
-			prev = h.loadState(ctx, userKey, stateKey, log)
+			prev, open = h.loadLast(ctx, userKey, stateKey, log)
 		}
 		if currentState.equals(prev) {
 			if ov.Retract() && !firing {
 				// The name's last push already resolved these alerts, so
 				// this group's row goes as it would after its own resolve.
 				h.updateState(ctx, userKey, stateKey, ownSub, currentState, log)
+			}
+			if firing && len(open) > 0 {
+				// Grafana's repeats keep the open row alive while the alert
+				// fires, as the last push's row is not.
+				h.saveOpen(ctx, userKey, stateKey, open, open, log)
 			}
 			log.Debug("alert state unchanged, skipping", "alertname", stateKey)
 			continue
@@ -284,13 +292,27 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 		}
 
 		// Build and send notification.
+		keys := instanceKeysOf(g)
+		named := keys.pick(open, firing)
 		var req pushward.SendNotificationRequest
 		if len(g.firing)+len(g.resolved) == 1 {
 			req = h.buildSingleNotification(g)
 		} else {
-			req = h.buildGroupedNotification(g)
+			req = h.buildGroupedNotification(g, named)
+		}
+		if ov.Retract() {
+			// The apps keep a retracted push in their history with its
+			// firing body, and no resolved push follows it. Named, the alert
+			// would count as firing for good; unnamed, the apps list the
+			// source's pushes by thread.
+			delete(req.Metadata, "alertname")
 		}
 		req.Level = ov.LevelOr(req.Level)
+
+		var next openKeys
+		if open != nil {
+			next = h.sendPairingRows(ctx, cl, log, g, keys, named, open)
+		}
 
 		// Only a fingerprint that was not firing before starts repeats. A
 		// group that changed by resolving some of its alerts goes out plain,
@@ -299,7 +321,14 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 		if newlyFiring(g, prev) {
 			identity = stateKey
 		}
-		if err := ack.Send(ctx, cl, log, req, identity); err != nil {
+		err := ack.Send(ctx, cl, log, req, identity)
+		if next != nil {
+			if err == nil {
+				next.set(named)
+			}
+			h.saveOpen(ctx, userKey, stateKey, open, next, log)
+		}
+		if err != nil {
 			log.Error("failed to send notification", "alertname", alertname, "error", err)
 			apiErr = err
 			// With no last push read (none, or the read failed) there are no
@@ -397,19 +426,31 @@ func (h *Handler) buildState(g *alertGroup) *alertGroupState {
 	return s
 }
 
-// loadState returns the previously stored state of an alert group, or nil
-// when there is none or it cannot be read. nil compares as changed, so a store
-// error never drops a notification.
-func (h *Handler) loadState(ctx context.Context, userKey, stateKey string, log *slog.Logger) *alertGroupState {
-	raw, err := h.store.Get(ctx, "grafana", userKey, stateKey, "")
+// loadLast returns the alert name's last push, or nil when there is none, and
+// its open keys, empty when it has none. Both are nil when the rows cannot be
+// read. A nil last push compares as changed, so a store error never drops a
+// notification.
+func (h *Handler) loadLast(ctx context.Context, userKey, stateKey string, log *slog.Logger) (*alertGroupState, openKeys) {
+	rows, err := h.store.GetGroup(ctx, "grafana", userKey, stateKey)
 	if err != nil {
 		log.Warn("failed to read alert state", "key", stateKey, "error", err)
-		return nil
+		return nil, nil
 	}
-	if raw == nil {
-		return nil // no prior state
+	var last *alertGroupState
+	if raw, ok := rows[""]; ok {
+		last = decodeState(raw, stateKey, log)
 	}
-	return decodeState(raw, stateKey, log)
+	open := openKeys{}
+	if raw, ok := rows[openSub]; ok {
+		var ids []string
+		if err := json.Unmarshal(raw, &ids); err != nil {
+			log.Warn("failed to decode open keys", "key", stateKey, "error", err)
+		}
+		for _, id := range ids {
+			open[id] = struct{}{}
+		}
+	}
+	return last, open
 }
 
 func decodeState(raw json.RawMessage, stateKey string, log *slog.Logger) *alertGroupState {
@@ -523,6 +564,175 @@ func (h *Handler) setState(ctx context.Context, userKey, stateKey, sub string, c
 	}
 }
 
+// The PushWard apps show a source as alerts while its newest notification
+// names one (the alertname entry). They keep the newest notification per
+// alert name and instance and count it firing unless its body starts with
+// "Resolved" and the dot separator. The instance is the first of
+// instanceKeyLabels set in the metadata, else the fingerprint, else none, and
+// then the notification counts on its own. A push about one alert names its
+// own instance, so its resolved push replaces it. A push about a group names
+// one instance of the group, so the group's next push replaces that one, but
+// the apps would count an instance that pushed before and resolved inside a
+// group as firing for good. Such an instance gets a resolved notification of
+// its own without a push (a pairing row), and the open row of the alert name
+// lists the instances whose newest notification still fires, so only those
+// get one.
+const (
+	// openSub is the sub key of the alert name's open row.
+	openSub = "open"
+	// maxPairingRows caps the pairing rows of one alert name per webhook.
+	maxPairingRows = 32
+	// maxOpenKeys caps the instances an open row lists.
+	maxOpenKeys = 256
+)
+
+// instanceKeyLabels are the labels the apps tell the instances of an alert
+// apart by, the first one set winning.
+var instanceKeyLabels = []string{"instance", "pod", "job", "job_name", "container", "service", "namespace"}
+
+// keyOf returns the metadata entry the apps tell a's instance by, as a push
+// about a stores it: the first instanceKeyLabels set, else the fingerprint.
+// Both are "" when a has neither.
+func keyOf(a alert) (label, value string) {
+	for _, k := range instanceKeyLabels {
+		if v := text.TruncateHard(a.Labels[k], maxMetaValueLen); v != "" {
+			return k, v
+		}
+	}
+	if v := text.TruncateHard(a.Fingerprint, maxMetaValueLen); v != "" {
+		return "fingerprint", v
+	}
+	return "", ""
+}
+
+// instanceKey is one instance of an alert name in a webhook. alert is the one
+// a push about the instance is built from: a firing one when any alert with
+// that key fires, which firing reports.
+type instanceKey struct {
+	label, value string
+	alert        alert
+	firing       bool
+}
+
+// instanceKeys are the instances of a webhook's alerts, ordered by value.
+type instanceKeys []instanceKey
+
+func instanceKeysOf(g *alertGroup) instanceKeys {
+	seen := make(map[string]bool, len(g.firing)+len(g.resolved))
+	var out instanceKeys
+	// Firing alerts first, so an instance with any alert firing is taken
+	// from a firing one.
+	for _, a := range slices.Concat(g.firing, g.resolved) {
+		label, value := keyOf(a)
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, instanceKey{label: label, value: value, alert: a, firing: a.Status == "firing"})
+	}
+	slices.SortFunc(out, func(x, y instanceKey) int { return strings.Compare(x.value, y.value) })
+	return out
+}
+
+// pick returns the instance a push about the group names: a firing one when
+// anything fires, else a resolved one, and of those one whose newest
+// notification the apps count as firing, so the push replaces it. nil when no
+// alert has a key.
+func (ks instanceKeys) pick(open openKeys, firing bool) *instanceKey {
+	var first *instanceKey
+	for i := range ks {
+		k := &ks[i]
+		if k.firing != firing {
+			continue
+		}
+		if open.has(k.value) {
+			return k
+		}
+		if first == nil {
+			first = k
+		}
+	}
+	return first
+}
+
+// openKeys are the instances of an alert name whose newest notification the
+// apps count as firing, by a hash of the key.
+type openKeys map[string]struct{}
+
+func openID(value string) string { return text.HashHex(value, 8) }
+
+func (o openKeys) has(value string) bool {
+	_, ok := o[openID(value)]
+	return ok
+}
+
+// set records what a notification about k left in the apps.
+func (o openKeys) set(k *instanceKey) {
+	switch {
+	case k == nil:
+	case !k.firing:
+		delete(o, openID(k.value))
+	case len(o) < maxOpenKeys:
+		o[openID(k.value)] = struct{}{}
+	}
+}
+
+// sendPairingRows sends the pairing rows of g, notifications without a push
+// that read as a resolved push: one for each instance of g that the apps still
+// count as firing, has nothing firing in g and is not the one the push about g
+// names. It returns the open keys once those are in.
+func (h *Handler) sendPairingRows(ctx context.Context, cl *pushward.Client, log *slog.Logger, g *alertGroup, keys instanceKeys, named *instanceKey, open openKeys) openKeys {
+	next := maps.Clone(open)
+	ov := overrides.FromContext(ctx)
+	sent := 0
+	send := func(req pushward.SendNotificationRequest, value string) bool {
+		if sent == maxPairingRows {
+			log.Warn("pairing rows capped, instances left firing in the apps", "alertname", g.alertname, "cap", maxPairingRows)
+			return false
+		}
+		sent++
+		req.Push = pushward.BoolPtr(false)
+		req.Level = ov.LevelOr(req.Level)
+		if err := cl.SendNotification(ctx, req); err != nil {
+			log.Warn("failed to send pairing row", "alertname", g.alertname, "error", err)
+			return true
+		}
+		delete(next, openID(value))
+		return true
+	}
+	for i := range keys {
+		k := &keys[i]
+		if k.firing || k == named || !open.has(k.value) {
+			continue
+		}
+		if !send(h.buildSingleNotification(&alertGroup{alertname: g.alertname, resolved: []alert{k.alert}}), k.value) {
+			break
+		}
+	}
+	return next
+}
+
+// saveOpen stores next as the alert name's open keys for StaleTimeout, or
+// drops the row once none is left. old is what was read.
+func (h *Handler) saveOpen(ctx context.Context, userKey, stateKey string, old, next openKeys, log *slog.Logger) {
+	if len(next) == 0 {
+		if len(old) > 0 {
+			if err := h.store.Delete(ctx, "grafana", userKey, stateKey, openSub); err != nil {
+				log.Warn("failed to delete open keys", "key", stateKey, "error", err)
+			}
+		}
+		return
+	}
+	data, err := json.Marshal(slices.Sorted(maps.Keys(next)))
+	if err != nil {
+		log.Warn("failed to marshal open keys", "key", stateKey, "error", err)
+		return
+	}
+	if err := h.store.Set(ctx, "grafana", userKey, stateKey, openSub, data, h.config.StaleTimeout); err != nil {
+		log.Warn("failed to store open keys", "key", stateKey, "error", err)
+	}
+}
+
 // buildSingleNotification constructs a notification for a group with exactly one alert.
 func (h *Handler) buildSingleNotification(g *alertGroup) pushward.SendNotificationRequest {
 	var a alert
@@ -566,8 +776,9 @@ func (h *Handler) buildSingleNotification(g *alertGroup) pushward.SendNotificati
 	return req
 }
 
-// buildGroupedNotification constructs a notification for a group with 2+ alerts.
-func (h *Handler) buildGroupedNotification(g *alertGroup) pushward.SendNotificationRequest {
+// buildGroupedNotification constructs a notification for a group with 2+
+// alerts. Its metadata names the instance named, when there is one.
+func (h *Handler) buildGroupedNotification(g *alertGroup, named *instanceKey) pushward.SendNotificationRequest {
 	// Pick the representative alert (first firing, or first resolved if none firing).
 	var representative alert
 	if len(g.firing) > 0 {
@@ -597,7 +808,7 @@ func (h *Handler) buildGroupedNotification(g *alertGroup) pushward.SendNotificat
 
 	h.setURL(&req, representative)
 	req.Media = pushward.MediaImage(text.SanitizeURL(representative.ImageURL))
-	req.Metadata = h.buildGroupedMetadata(g, representative)
+	req.Metadata = h.buildGroupedMetadata(g, representative, named)
 	return req
 }
 
@@ -723,7 +934,7 @@ func (h *Handler) buildAlertMetadata(a alert) map[string]string {
 // buildGroupedMetadata builds metadata for a grouped notification.
 // Each alert gets a dedicated metadata entry with all its details packed into
 // one value, matching the level of detail that Pushover/other tools provide.
-func (h *Handler) buildGroupedMetadata(g *alertGroup, representative alert) map[string]string {
+func (h *Handler) buildGroupedMetadata(g *alertGroup, representative alert, named *instanceKey) map[string]string {
 	meta := newMetaMap()
 	allAlerts := slices.Concat(g.firing, g.resolved)
 
@@ -731,12 +942,18 @@ func (h *Handler) buildGroupedMetadata(g *alertGroup, representative alert) map[
 	meta.add("firing_count", strconv.Itoa(len(g.firing)))
 	meta.add("resolved_count", strconv.Itoa(len(g.resolved)))
 	meta.add("alertname", representative.Labels["alertname"])
+	// The instance the apps file this push under. A label common to the
+	// group is set on that alert too, so it is the named label or comes after
+	// it in instanceKeyLabels and does not change which instance that is.
+	if named != nil {
+		meta.add(named.label, named.value)
+	}
 	meta.add("starts_at", normalizeTimestamp(representative.StartsAt))
 	meta.add("silence_url", text.SanitizeURL(representative.SilenceURL))
 	meta.add("generator_url", text.SanitizeURL(representative.GeneratorURL))
 
 	for _, key := range []string{"severity", "job", "job_name", "namespace", "cluster", "grafana_folder"} {
-		if v := commonLabelValue(allAlerts, key); v != "" {
+		if v := commonLabelValue(allAlerts, key); v != "" && !meta.has(key) {
 			meta.add(key, v)
 		}
 	}
