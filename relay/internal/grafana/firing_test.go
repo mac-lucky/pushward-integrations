@@ -506,6 +506,53 @@ func TestPushGoesAheadOfItsPairingRows(t *testing.T) {
 	}
 }
 
+// In a webhook with several alert names every push goes out ahead of any
+// name's resolved rows, so near the end of the account's quota the rows of one
+// name cannot use up what another name's push needed.
+func TestPushesGoAheadOfEveryPairingRow(t *testing.T) {
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	var left atomic.Int32
+	left.Store(3)
+	h := handlerAt(t, refusingServer(t, srv.URL, func(pushward.SendNotificationRequest) bool {
+		return left.Add(-1) < 0
+	}).URL)
+	if w := postWith(t, h, "", firingWebhook(fire("X", "a"), fire("X", "b"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if w := postWith(t, h, "", firingWebhook(resolve("X", "a"), fire("X", "b"), fire("Y", "c"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s, want both pushes sent and a's row refused", w.Code, w.Body.String())
+	}
+	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+	if len(ns) != 3 || !isPush(ns[1]) || ns[1].Title != "X" || !isPush(ns[2]) || ns[2].Title != "Y" {
+		t.Fatalf("notifications = %+v, want the group and the two pushes of the second webhook", ns)
+	}
+	if _, firing := appsFiring(ns); !maps.Equal(firing, map[string]int{"X": 2, "Y": 1}) {
+		t.Errorf("firing %v, want a still counted next to b, and c", firing)
+	}
+}
+
+// The rows of every alert name follow the webhook's last push, in the order
+// of the names.
+func TestPairingRowsFollowEveryPush(t *testing.T) {
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerAt(t, srv.URL)
+	for _, payload := range []string{
+		firingWebhook(fire("X", "a"), fire("X", "b"), fire("Y", "c"), fire("Y", "d")),
+		firingWebhook(resolve("X", "a"), fire("X", "b"), resolve("Y", "c"), fire("Y", "d"), fire("Z", "e")),
+	} {
+		if w := postWith(t, h, "", payload); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+	}
+	var got []string
+	for _, n := range acktest.Notifications(t, testutil.GetCalls(calls, mu))[2:] {
+		got = append(got, fmt.Sprintf("%s push=%v", n.Title, isPush(n)))
+	}
+	if want := []string{"X push=true", "Y push=true", "Z push=true", "X push=false", "Y push=false"}; !slices.Equal(got, want) {
+		t.Errorf("second webhook sent %q, want %q", got, want)
+	}
+}
+
 // The row that answers a group's push from before is filed under the job
 // alone, and follows the push.
 func TestPairingRowForAGroupPushFromBefore(t *testing.T) {
