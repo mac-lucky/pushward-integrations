@@ -1,13 +1,19 @@
 package grafana
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	neturl "net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -354,10 +360,10 @@ var (
 
 // storeWithLast is a store holding the record the relay before wrote of the
 // last push about X.
-func storeWithLast(t *testing.T, firing ...string) *state.MemoryStore {
+func storeWithLast(t *testing.T, firing, resolved []string) *state.MemoryStore {
 	t.Helper()
 	store := state.NewMemoryStore()
-	raw, err := json.Marshal(alertGroupState{Firing: firing, Resolved: []string{}})
+	raw, err := json.Marshal(alertGroupState{Firing: firing, Resolved: append([]string{}, resolved...)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,52 +375,140 @@ func storeWithLast(t *testing.T, firing ...string) *state.MemoryStore {
 
 func TestAppsCountAlertsFiringAcrossTheUpdate(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		before pushward.SendNotificationRequest
-		firing []string
-		steps  []firingStep
+		name             string
+		before           pushward.SendNotificationRequest
+		firing, resolved []string
+		steps            []firingStep
 	}{
-		{"one alert, then a group", singleBefore, []string{"X-b"}, []firingStep{
+		{"one alert, then a group", singleBefore, []string{"X-b"}, nil, []firingStep{
 			{[]fa{fire("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
 			{[]fa{resolve("X", "a"), resolve("X", "b")}, map[string]int{}},
 		}},
-		{"a group that shrinks", groupBefore, []string{"X-a", "X-b"}, []firingStep{
+		{"a group that shrinks", groupBefore, []string{"X-a", "X-b"}, nil, []firingStep{
 			{[]fa{resolve("X", "a"), fire("X", "b")}, map[string]int{"X": 1}},
 			{[]fa{resolve("X", "b")}, map[string]int{}},
 		}},
-		{"a group that resolves at once", groupBefore, []string{"X-a", "X-b"}, []firingStep{
+		{"a group that resolves at once", groupBefore, []string{"X-a", "X-b"}, nil, []firingStep{
 			{[]fa{resolve("X", "a"), resolve("X", "b")}, map[string]int{}},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := storeWithLast(t, tc.firing...)
+			store := storeWithLast(t, tc.firing, tc.resolved)
 			testFiringSequence(t, "", labelSets[0].labels, store, []pushward.SendNotificationRequest{tc.before}, tc.steps)
 		})
 	}
 }
 
+// refusingServer stands in front of the mock server at url and answers 403 to
+// the notification sends refuse picks, as the server answers a send over the
+// account's quota (a 4xx, which the client does not retry). Every other
+// request reaches the mock server, which records it.
+func refusingServer(t *testing.T, url string, refuse func(pushward.SendNotificationRequest) bool) *httptest.Server {
+	t.Helper()
+	target, err := neturl.Parse(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/notifications" {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var n pushward.SendNotificationRequest
+			if json.Unmarshal(body, &n) == nil && refuse(n) {
+				http.Error(w, `{"status": 403, "title": "Forbidden"}`, http.StatusForbidden)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func isPush(n pushward.SendNotificationRequest) bool { return n.Push == nil || *n.Push }
+
+// A push that fails sends none of its resolved rows: the instances the apps
+// count as firing stay so while any of them fires, and Grafana's retry pairs
+// them.
+func TestFailedPushSendsNoPairingRows(t *testing.T) {
+	store := state.NewMemoryStore()
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerWith(t, srv.URL, store)
+	refused := handlerWith(t, refusingServer(t, srv.URL, isPush).URL, store)
+	for i, step := range []struct {
+		h      http.Handler
+		alerts []fa
+		ok     bool
+		want   map[string]int
+	}{
+		{h, []fa{fire("X", "a"), fire("X", "b")}, true, map[string]int{"X": 1}},
+		{refused, []fa{resolve("X", "a"), fire("X", "b")}, false, map[string]int{"X": 1}},
+		{h, []fa{resolve("X", "a"), fire("X", "b")}, true, map[string]int{"X": 1}},
+		{h, []fa{resolve("X", "b")}, true, map[string]int{}},
+	} {
+		if w := postWith(t, step.h, "", firingWebhook(step.alerts...)); (w.Code == http.StatusOK) != step.ok {
+			t.Fatalf("step %d: %d %s", i+1, w.Code, w.Body.String())
+		}
+		if _, firing := appsFiring(acktest.Notifications(t, testutil.GetCalls(calls, mu))); !maps.Equal(firing, step.want) {
+			t.Errorf("step %d: firing %v, want %v", i+1, firing, step.want)
+		}
+	}
+}
+
+// The push goes out ahead of its resolved rows, so on the last notification
+// of the account's quota the push is the one sent. The row refused leaves its
+// instance counted as firing.
+func TestPushGoesAheadOfItsPairingRows(t *testing.T) {
+	store := state.NewMemoryStore()
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerWith(t, srv.URL, store)
+	var left atomic.Int32
+	left.Store(1)
+	lastOne := handlerWith(t, refusingServer(t, srv.URL, func(pushward.SendNotificationRequest) bool {
+		return left.Add(-1) < 0
+	}).URL, store)
+	if w := postWith(t, h, "", firingWebhook(fire("X", "a"), fire("X", "b"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if w := postWith(t, lastOne, "", firingWebhook(resolve("X", "a"), fire("X", "b"), fire("X", "c"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+	if len(ns) != 2 || !isPush(ns[1]) || ns[1].Subtitle != "Grafana · 2 firing, 1 resolved" {
+		t.Fatalf("notifications = %+v, want the group and its next push", ns)
+	}
+	if _, firing := appsFiring(ns); firing["X"] != 2 {
+		t.Errorf("firing %v, want a still counted next to b", firing)
+	}
+}
+
 // The row that answers a group's push from before is filed under the job
-// alone, and goes out ahead of the push.
+// alone, and follows the push.
 func TestPairingRowForAGroupPushFromBefore(t *testing.T) {
 	srv, calls, mu := testutil.MockPushWardServer(t)
-	h := handlerWith(t, srv.URL, storeWithLast(t, "X-a", "X-b"))
+	h := handlerWith(t, srv.URL, storeWithLast(t, []string{"X-a", "X-b"}, nil))
 	if w := postWith(t, h, "", firingWebhook(resolve("X", "a"), fire("X", "b"))); w.Code != http.StatusOK {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
 	if len(ns) != 2 {
-		t.Fatalf("%d notifications, want the row and the push", len(ns))
+		t.Fatalf("%d notifications, want the push and the row", len(ns))
 	}
-	assertSameRequest(t, ns[0], pushward.SendNotificationRequest{
+	if !isPush(ns[0]) || ns[0].Metadata["instance"] != "b" {
+		t.Errorf("push = %+v, want the group's, filed under b", ns[0])
+	}
+	assertSameRequest(t, ns[1], pushward.SendNotificationRequest{
 		Title: "X", Subtitle: "Grafana", Body: "Resolved · X",
 		ThreadID: "grafana", CollapseID: text.SlugHash("grafana", "X", 6), Level: pushward.LevelPassive,
 		Source: "grafana", SourceDisplayName: "Grafana",
 		Metadata: map[string]string{"alertname": "X", "job": "node"},
 		Push:     pushward.BoolPtr(false),
 	})
-	if ns[1].Push == nil || !*ns[1].Push || ns[1].Metadata["instance"] != "b" {
-		t.Errorf("push = %+v, want the group's, filed under b", ns[1])
-	}
 }
 
 // The notification a resolved instance gets so the apps stop counting it is
@@ -432,7 +526,10 @@ func TestPairingRowIsTheResolvedPushWithoutAPush(t *testing.T) {
 	}
 	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
 	if len(ns) != 3 {
-		t.Fatalf("%d notifications, want the group, a's row and the group again", len(ns))
+		t.Fatalf("%d notifications, want the group, the group again and a's row", len(ns))
+	}
+	if !isPush(ns[1]) || ns[1].Metadata["instance"] != "b" {
+		t.Errorf("second = %+v, want the group's push, filed under b", ns[1])
 	}
 
 	srv2, calls2, mu2 := testutil.MockPushWardServer(t)
@@ -441,11 +538,7 @@ func TestPairingRowIsTheResolvedPushWithoutAPush(t *testing.T) {
 	}
 	want := acktest.Notifications(t, testutil.GetCalls(calls2, mu2))[0]
 	want.Push = pushward.BoolPtr(false)
-	assertSameRequest(t, ns[1], want)
-
-	if ns[2].Push == nil || !*ns[2].Push || ns[2].Metadata["instance"] != "b" {
-		t.Errorf("last = %+v, want the group's push, filed under b", ns[2])
-	}
+	assertSameRequest(t, ns[2], want)
 }
 
 func assertSameRequest(t *testing.T, got, want pushward.SendNotificationRequest) {
@@ -615,4 +708,25 @@ func TestGroupedPushNamesAnInstance(t *testing.T) {
 		},
 		Push: pushward.BoolPtr(true),
 	})
+}
+
+// The record of instances the apps count as firing keeps maxOpenKeys of
+// them. One past that is left out, and set says so; one already listed
+// stays.
+func TestOpenKeysCapped(t *testing.T) {
+	open := openKeys{}
+	for i := range maxOpenKeys {
+		if !open.set(&instanceKey{value: fmt.Sprintf("i%03d", i), firing: true}) {
+			t.Fatalf("key %d left out below the cap", i)
+		}
+	}
+	if open.set(&instanceKey{value: "new", firing: true}) || open.has("new") {
+		t.Error("a key past the cap was recorded")
+	}
+	if !open.set(&instanceKey{value: "i000", firing: true}) || !open.has("i000") {
+		t.Error("a key already listed was reported left out")
+	}
+	if !open.set(&instanceKey{value: "i000"}) || open.has("i000") || len(open) != maxOpenKeys-1 {
+		t.Error("a resolved key stayed listed")
+	}
 }

@@ -317,11 +317,6 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 		}
 		req.Level = ov.LevelOr(req.Level)
 
-		var next openKeys
-		if open != nil {
-			next = h.sendPairingRows(ctx, cl, log, g, keys, named, older, open)
-		}
-
 		// Only a fingerprint that was not firing before starts repeats. A
 		// group that changed by resolving some of its alerts goes out plain,
 		// so an alert already acknowledged does not start over.
@@ -329,14 +324,7 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 		if newlyFiring(g, prev) {
 			identity = stateKey
 		}
-		err := ack.Send(ctx, cl, log, req, identity)
-		if next != nil {
-			if err == nil {
-				next.set(named)
-			}
-			h.saveOpen(ctx, userKey, stateKey, open, next, log)
-		}
-		if err != nil {
+		if err := ack.Send(ctx, cl, log, req, identity); err != nil {
 			log.Error("failed to send notification", "alertname", alertname, "error", err)
 			apiErr = err
 			// With no last push read (none, or the read failed) there are no
@@ -364,6 +352,18 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 		}
 		log.Info("notification sent", "alertname", alertname,
 			"firing", len(g.firing), "resolved", len(g.resolved))
+
+		// The pairing rows follow the push. A push that fails sends none,
+		// so an instance the apps count as firing stays so until Grafana's
+		// retry, and on the account's last notification the push goes out
+		// rather than a row.
+		if open != nil {
+			next := h.sendPairingRows(ctx, cl, log, g, keys, named, older, open)
+			if !next.set(named) {
+				log.Warn("open keys capped, instance not recorded", "alertname", alertname, "cap", maxOpenKeys)
+			}
+			h.saveOpen(ctx, userKey, stateKey, open, next, log)
+		}
 
 		// Store state after successful send.
 		if ov.Retract() {
@@ -675,15 +675,19 @@ func (o openKeys) has(value string) bool {
 	return ok
 }
 
-// set records what a notification about k left in the apps.
-func (o openKeys) set(k *instanceKey) {
+// set records what a notification about k left in the apps. It reports false
+// when k fires and is left out, as o lists maxOpenKeys others.
+func (o openKeys) set(k *instanceKey) bool {
 	switch {
 	case k == nil:
 	case !k.firing:
 		delete(o, openID(k.value))
-	case len(o) < maxOpenKeys:
+	case len(o) < maxOpenKeys || o.has(k.value):
 		o[openID(k.value)] = struct{}{}
+	default:
+		return false
 	}
+	return true
 }
 
 // carriedOver reads the alert name's last push when a relay from before the
