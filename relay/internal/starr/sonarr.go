@@ -369,9 +369,10 @@ func (h *Handler) handleSonarrManualInteraction(ctx context.Context, userKey str
 
 // sonarrManualInteractionMedia gives a manual-interaction push the thread,
 // series line, metadata and poster the series' Grab and Download pushes carry.
-// Nil when the payload names no series.
+// Nil when the payload names no series, or one without the TVDB id its thread
+// is keyed by: on the sonarr thread its title would head the whole group.
 func sonarrManualInteractionMedia(p *ManualInteractionPayload) *mediaRef {
-	if p.Series == nil || p.Series.Title == "" {
+	if p.Series == nil || p.Series.Title == "" || p.Series.TvdbID <= 0 {
 		return nil
 	}
 	s := *p.Series

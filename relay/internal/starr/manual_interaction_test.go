@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/mac-lucky/pushward-integrations/shared/pushward"
@@ -144,33 +145,55 @@ func TestManualInteractionPush(t *testing.T) {
 			},
 		},
 		{
-			// The series' other events fall back to the provider thread the same way.
-			name:  "a series without a tvdb id stays on the provider thread with its title",
+			// Without the id there is no series thread to join, and a series
+			// title on the sonarr thread would head that whole group.
+			name:  "a series without a tvdb id sends the unmatched push",
 			route: "/sonarr",
 			payload: `{"eventType":"ManualInteractionRequired","downloadId":"dl-1",
-				"series":{"id":7,"title":"Breaking Bad"},
-				"downloadInfo":{"quality":"HDTV-1080p","title":"` + sonarrRelease + `","statusMessages":[]}}`,
+				"series":{"id":7,"title":"Breaking Bad","images":[{"coverType":"poster","remoteUrl":"https://artworks.thetvdb.com/banners/posters/81189-10.jpg"}]},
+				"downloadInfo":{"quality":"HDTV-1080p","title":"` + sonarrRelease + `"},
+				"downloadStatusMessages":[{"title":"` + sonarrRelease + `","messages":["` + byIDReason + `"]}]}`,
 			want: pushward.SendNotificationRequest{
 				Title:             "Sonarr",
-				Subtitle:          "Breaking Bad" + text.SepDot + "HDTV-1080p",
-				Body:              "Import needs attention\n" + sonarrRelease,
+				Subtitle:          sonarrRelease,
+				Body:              manualInteractionDefaultReason,
 				ThreadID:          "sonarr",
 				CollapseID:        "sonarr-manual-interaction-f45e1b72e371",
 				Level:             pushward.LevelActive,
 				Source:            "sonarr",
 				SourceDisplayName: "Sonarr",
-				Metadata:          map[string]string{"series_title": "Breaking Bad"},
 				Push:              pushward.BoolPtr(true),
 			},
 		},
 		{
+			name:  "a movie without a tmdb id sends the unmatched push",
+			route: "/radarr",
+			payload: `{"eventType":"ManualInteractionRequired","downloadId":"dl-1",
+				"movie":{"id":1,"title":"Inception","year":2010,"images":[{"coverType":"poster","remoteUrl":"https://image.tmdb.org/t/p/original/inception-poster.jpg"}]},
+				"downloadInfo":{"quality":"Bluray-1080p","title":"` + radarrRelease + `"},
+				"downloadStatusMessages":[{"title":"` + radarrRelease + `","messages":["Unknown Movie"]}]}`,
+			want: pushward.SendNotificationRequest{
+				Title:             "Radarr",
+				Subtitle:          radarrRelease,
+				Body:              manualInteractionDefaultReason,
+				ThreadID:          "radarr",
+				CollapseID:        "radarr-manual-interaction-f45e1b72e371",
+				Level:             pushward.LevelActive,
+				Source:            "radarr",
+				SourceDisplayName: "Radarr",
+				Push:              pushward.BoolPtr(true),
+			},
+		},
+		{
+			// The unmatched push reads its reason only from downloadInfo, so the
+			// downloadStatusMessages Sonarr sends leave the default body.
 			name:    "sonarr without a series is unchanged",
 			route:   "/sonarr",
 			payload: fixture(t, "sonarr/manual_interaction_unknown_series.json"),
 			want: pushward.SendNotificationRequest{
 				Title:             "Sonarr",
 				Subtitle:          "Some.Unmatched.Show.S01E01.1080p.WEB-DL.H264-GROUP",
-				Body:              "Unknown Series",
+				Body:              manualInteractionDefaultReason,
 				ThreadID:          "sonarr",
 				CollapseID:        "sonarr-manual-interaction-767ac96b6547",
 				Level:             pushward.LevelActive,
@@ -186,7 +209,7 @@ func TestManualInteractionPush(t *testing.T) {
 			want: pushward.SendNotificationRequest{
 				Title:             "Radarr",
 				Subtitle:          "Some.Unmatched.Movie.2024.2160p.WEB-DL.DDP5.1.H265-GROUP",
-				Body:              "Unknown Movie",
+				Body:              manualInteractionDefaultReason,
 				ThreadID:          "radarr",
 				CollapseID:        "radarr-manual-interaction-767ac96b6547",
 				Level:             pushward.LevelActive,
@@ -383,43 +406,56 @@ func TestStarrAppPushesKeepTheirThreads(t *testing.T) {
 	}
 }
 
-func TestManualInteractionReason(t *testing.T) {
+func TestManualInteractionReasons(t *testing.T) {
 	msgs := func(m ...string) []ManualDLStatusMsg { return []ManualDLStatusMsg{{Title: "t", Messages: m}} }
 	for _, tc := range []struct {
-		name string
-		p    ManualInteractionPayload
-		want string
+		name                  string
+		p                     ManualInteractionPayload
+		wantReason, wantMedia string
 	}{
-		{"top level, as Radarr and Sonarr send it", ManualInteractionPayload{DownloadStatusMessages: msgs("Unknown Series")}, "Unknown Series"},
-		{"inside downloadInfo", ManualInteractionPayload{DownloadInfo: ManualDLInfo{StatusMessages: msgs("Cannot import")}}, "Cannot import"},
-		{"top level first", ManualInteractionPayload{
+		{"top level, as Radarr and Sonarr send it", ManualInteractionPayload{DownloadStatusMessages: msgs("Unknown Series")}, "", "Unknown Series"},
+		{"inside downloadInfo", ManualInteractionPayload{DownloadInfo: ManualDLInfo{StatusMessages: msgs("Cannot import")}}, "Cannot import", "Cannot import"},
+		{"both", ManualInteractionPayload{
 			DownloadStatusMessages: msgs("Unknown Series"),
 			DownloadInfo:           ManualDLInfo{StatusMessages: msgs("Cannot import")},
-		}, "Unknown Series"},
-		{"first message with text", ManualInteractionPayload{DownloadStatusMessages: []ManualDLStatusMsg{
+		}, "Cannot import", "Unknown Series"},
+		{"first top-level message with text", ManualInteractionPayload{DownloadStatusMessages: []ManualDLStatusMsg{
 			{Title: "a.mkv"}, {Title: "b.mkv", Messages: []string{" ", "Not a sample"}},
-		}}, "Not a sample"},
-		{"none", ManualInteractionPayload{DownloadStatusMessages: msgs()}, ""},
+		}}, "", "Not a sample"},
+		{"none", ManualInteractionPayload{DownloadStatusMessages: msgs()}, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := manualInteractionReason(&tc.p); got != tc.want {
-				t.Errorf("reason = %q, want %q", got, tc.want)
+			if got := manualInteractionReason(&tc.p); got != tc.wantReason {
+				t.Errorf("manualInteractionReason = %q, want %q", got, tc.wantReason)
+			}
+			if got := downloadStatusReason(&tc.p); got != tc.wantMedia {
+				t.Errorf("downloadStatusReason = %q, want %q", got, tc.wantMedia)
 			}
 		})
 	}
 }
 
-// The tracked card of a download flips to Needs attention with the reason
-// Sonarr sends at the payload's top level.
-func TestSonarrManualInteractionCardShowsReason(t *testing.T) {
-	mux, _, calls, mu := newHandler(t, testConfig())
-	for _, f := range []string{"sonarr/grab.json", "sonarr/manual_interaction_series.json"} {
-		if w := sendSonarr(t, mux, fixture(t, f)); w.Code != http.StatusOK {
-			t.Fatalf("%s: %d %s", f, w.Code, w.Body.String())
-		}
-	}
-	got := testutil.LastActivityUpdate(t, testutil.GetCalls(calls, mu))
-	if got.State != "Needs attention" || got.Subtitle != "No files found are eligible for import in /downloads/Breaking.Bad.S02E05.1080p.HDTV.x264-GROUP" {
-		t.Errorf("card = %q / %q, want Needs attention with the reason", got.State, got.Subtitle)
+// A tracked card flips to Needs attention and keeps its series or movie line:
+// the reason Radarr and Sonarr send in downloadStatusMessages goes only into
+// the push.
+func TestManualInteractionCardKeepsItsLine(t *testing.T) {
+	for _, tc := range []struct {
+		route, grab, manual, want string
+	}{
+		{"/sonarr", "sonarr/grab.json", "sonarr/manual_interaction_series.json", "Breaking Bad - S02E05" + text.SepDot + "HDTV-1080p"},
+		{"/radarr", "radarr/grab.json", "radarr/manual_interaction_movie.json", "Radarr" + text.SepDot + "Inception (2010)" + text.SepDot + "Bluray-1080p"},
+	} {
+		t.Run(tc.manual, func(t *testing.T) {
+			mux, _, calls, mu := newHandler(t, testConfig())
+			for _, f := range []string{tc.grab, tc.manual} {
+				if w := sendRaw(t, mux, tc.route, fixture(t, f)); w.Code != http.StatusOK {
+					t.Fatalf("%s: %d %s", f, w.Code, w.Body.String())
+				}
+			}
+			got := testutil.LastActivityUpdate(t, testutil.GetCalls(calls, mu))
+			if want := manualInteractionUpdate(tc.want).Content; !reflect.DeepEqual(got, want) {
+				t.Errorf("card\n got %+v\nwant %+v", got, want)
+			}
+		})
 	}
 }

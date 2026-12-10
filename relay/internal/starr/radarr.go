@@ -393,9 +393,10 @@ func (h *Handler) handleRadarrManualInteraction(ctx context.Context, userKey str
 
 // radarrManualInteractionMedia gives a manual-interaction push the thread,
 // movie title, metadata and poster the movie's Grab and Download pushes carry.
-// Nil when the payload names no movie.
+// Nil when the payload names no movie, or one without the TMDB id its thread
+// is keyed by: on the radarr thread its title would head the whole group.
 func radarrManualInteractionMedia(p *ManualInteractionPayload) *mediaRef {
-	if p.Movie == nil || p.Movie.Title == "" {
+	if p.Movie == nil || p.Movie.Title == "" || p.Movie.TmdbID <= 0 {
 		return nil
 	}
 	m := *p.Movie

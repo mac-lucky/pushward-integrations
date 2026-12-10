@@ -350,19 +350,28 @@ func (h *Handler) retractManualInteraction(ctx context.Context, userKey string, 
 	h.deleteTrackedSlug(ctx, userKey, key)
 }
 
-// manualInteractionReason returns the human-readable failure reason from the
-// webhook payload, or "" when the payload carries no status message.
+// manualInteractionReason returns the first status message under
+// downloadInfo, or "". The tracked card and the push for an unmatched download
+// read only this. Radarr and Sonarr send the reason in downloadStatusMessages
+// instead, so those two keep their default text.
 func manualInteractionReason(p *ManualInteractionPayload) string {
-	for _, msgs := range [][]ManualDLStatusMsg{p.DownloadStatusMessages, p.DownloadInfo.StatusMessages} {
-		for _, m := range msgs {
-			for _, s := range m.Messages {
-				if s = strings.TrimSpace(s); s != "" {
-					return s
-				}
+	if len(p.DownloadInfo.StatusMessages) > 0 && len(p.DownloadInfo.StatusMessages[0].Messages) > 0 {
+		return p.DownloadInfo.StatusMessages[0].Messages[0]
+	}
+	return ""
+}
+
+// downloadStatusReason is the reason the push on the media's thread shows:
+// the first message in downloadStatusMessages, else manualInteractionReason.
+func downloadStatusReason(p *ManualInteractionPayload) string {
+	for _, m := range p.DownloadStatusMessages {
+		for _, s := range m.Messages {
+			if s = strings.TrimSpace(s); s != "" {
+				return s
 			}
 		}
 	}
-	return ""
+	return strings.TrimSpace(manualInteractionReason(p))
 }
 
 const manualInteractionDefaultReason = "Import requires manual interaction"
@@ -398,7 +407,6 @@ func manualInteractionBody(reason, release string) string {
 // on that series' or movie's thread with its title and poster, so it stacks
 // with the media's other pushes; without it, on the provider's own thread.
 func (h *Handler) handleManualInteractionNotify(ctx context.Context, userKey string, log *slog.Logger, provider string, p *ManualInteractionPayload, media *mediaRef) error {
-	reason := manualInteractionReason(p)
 	id := manualInteractionCollapseID(provider, p.DownloadID)
 	req := pushward.SendNotificationRequest{
 		Title:      text.Capitalize(provider),
@@ -409,13 +417,13 @@ func (h *Handler) handleManualInteractionNotify(ctx context.Context, userKey str
 	}
 	if media != nil {
 		req.Subtitle = text.Truncate(media.subtitle, 100)
-		req.Body = manualInteractionBody(reason, p.DownloadInfo.Title)
+		req.Body = manualInteractionBody(downloadStatusReason(p), p.DownloadInfo.Title)
 		req.ThreadID = media.threadID
 		req.Metadata = media.meta
 		req.Media = pushward.MediaImage(media.poster)
 	} else {
 		req.Subtitle = text.Truncate(p.DownloadInfo.Title, 80)
-		req.Body = cmp.Or(reason, manualInteractionDefaultReason)
+		req.Body = cmp.Or(manualInteractionReason(p), manualInteractionDefaultReason)
 		req.ThreadID = provider
 	}
 	if err := h.sendNotification(ctx, userKey, log, req); err != nil {
