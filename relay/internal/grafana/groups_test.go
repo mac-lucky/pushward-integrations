@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mac-lucky/pushward-integrations/relay/internal/ack/acktest"
+	"github.com/mac-lucky/pushward-integrations/relay/internal/client"
 	"github.com/mac-lucky/pushward-integrations/relay/internal/state"
 	"github.com/mac-lucky/pushward-integrations/shared/pushward"
 	"github.com/mac-lucky/pushward-integrations/shared/testutil"
@@ -570,6 +571,61 @@ func TestGroupRecordKeepsWhatTheAppsCountFiring(t *testing.T) {
 		}
 		alerts[0] = resolve("X", "i000")
 	}
+}
+
+// When the cap on notifications without a push stops the one that would show
+// an instance as Firing again, the log says the instance is left resolved.
+func TestPairingRowsCapLogsWhichWayACountIsLeft(t *testing.T) {
+	logs := captureLogs(t)
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	mem := state.NewMemoryStore()
+	stateKey := text.SlugHash("grafana", "X", 6)
+	// The second read, after the rows, finds another group firing on i05.
+	store := &groupReads{Store: mem, before: map[int]func(){2: func() {
+		other := groupRecord{At: stamp(), Keys: map[string]keyRecord{hashID("i05"): {Firing: []string{hashID("X-i05-other")}}}}
+		raw, err := json.Marshal(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.Set(context.Background(), "grafana", testKey, stateKey, recordSub("other"), raw, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}}}
+	h := &Handler{clients: client.NewPool(srv.URL, nil), config: testConfig(), store: store}
+	own := &groupRecord{At: stamp(), Keys: map[string]keyRecord{}}
+	g := &alertGroup{alertname: "X"}
+	for i := range maxPairingRows {
+		inst := fmt.Sprintf("i%02d", i)
+		own.Keys[hashID(inst)] = keyRecord{Sent: stamp(), Open: true}
+		g.resolved = append(g.resolved, alert{Status: "resolved", Labels: map[string]string{"alertname": "X", "instance": inst}, Fingerprint: "X-" + inst})
+	}
+	rs := &nameRecords{stateKey: stateKey, sub: recordSub("g"), all: records{recordSub("g"): own}}
+	h.sendPairingRows(context.Background(), h.clients.Get(testKey), slog.Default(), testKey, rs, g, instanceKeysOf(g), nil, nil, false)
+
+	if n := len(acktest.Notifications(t, testutil.GetCalls(calls, mu))); n != maxPairingRows {
+		t.Errorf("%d notifications, want %d", n, maxPairingRows)
+	}
+	if !strings.Contains(logs.String(), "pairing rows capped, instances left resolved in the apps") {
+		t.Errorf("cap not logged as leaving an instance resolved: %s", logs)
+	}
+	if strings.Contains(logs.String(), "left firing") {
+		t.Errorf("cap logged as leaving an instance firing: %s", logs)
+	}
+}
+
+// groupReads runs before[n] ahead of the n-th GetGroup.
+type groupReads struct {
+	state.Store
+	n      int
+	before map[int]func()
+}
+
+func (s *groupReads) GetGroup(ctx context.Context, provider, userKey, key string) (map[string]json.RawMessage, error) {
+	s.n++
+	if f := s.before[s.n]; f != nil {
+		f()
+	}
+	return s.Store.GetGroup(ctx, provider, userKey, key)
 }
 
 // captureLogs sends the default logger's output to a buffer for the test.

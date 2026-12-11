@@ -1126,7 +1126,13 @@ func (h *Handler) sendPairingRows(ctx context.Context, cl *pushward.Client, log 
 	left := maxPairingRows
 	send := func(req pushward.SendNotificationRequest, k *instanceKey, firing bool) bool {
 		if left == 0 {
-			log.Warn("pairing rows capped, instances left firing in the apps", "alertname", g.alertname, "cap", maxPairingRows)
+			// A resolved row left out leaves its instance counted as
+			// firing, a firing one as resolved.
+			msg := "pairing rows capped, instances left firing in the apps"
+			if firing {
+				msg = "pairing rows capped, instances left resolved in the apps"
+			}
+			log.Warn(msg, "alertname", g.alertname, "cap", maxPairingRows)
 			return false
 		}
 		left--
