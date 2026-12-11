@@ -187,6 +187,123 @@ func TestAlertNameOverTheCapDecodesTheCap(t *testing.T) {
 	}
 }
 
+// recordWrites runs before[n] ahead of the n-th write of a group record and
+// after[n] once it landed, and while read is set sends on it after each
+// GetGroup.
+type recordWrites struct {
+	state.Store
+	mu     sync.Mutex
+	n      int
+	before map[int]func()
+	after  map[int]func()
+	read   chan struct{}
+}
+
+func (s *recordWrites) Set(ctx context.Context, provider, userKey, key, subKey string, value json.RawMessage, ttl time.Duration) error {
+	if !strings.HasPrefix(subKey, recordSubPrefix) {
+		return s.Store.Set(ctx, provider, userKey, key, subKey, value, ttl)
+	}
+	s.mu.Lock()
+	s.n++
+	before, after := s.before[s.n], s.after[s.n]
+	s.mu.Unlock()
+	if before != nil {
+		before()
+	}
+	err := s.Store.Set(ctx, provider, userKey, key, subKey, value, ttl)
+	if after != nil {
+		after()
+	}
+	return err
+}
+
+func (s *recordWrites) GetGroup(ctx context.Context, provider, userKey, key string) (map[string]json.RawMessage, error) {
+	rows, err := s.Store.GetGroup(ctx, provider, userKey, key)
+	s.mu.Lock()
+	read := s.read
+	s.mu.Unlock()
+	if read != nil {
+		read <- struct{}{}
+	}
+	return rows, err
+}
+
+func (s *recordWrites) setRead(c chan struct{}) {
+	s.mu.Lock()
+	s.read = c
+	s.mu.Unlock()
+}
+
+// Grafana delivers a group's webhook twice (a retry after it stopped waiting,
+// or an HA peer) while the first delivery sends its pairing rows. The second
+// is a repeat and sends nothing, and whether it reads the group's record
+// before the first one's last write of it, while that write lands or after,
+// the instance the first one's push named stays recorded, so it is paired
+// when it resolves.
+func TestDuplicateDeliveryKeepsWhatThePairingRecorded(t *testing.T) {
+	w1 := firingWebhook(fire("X", "a"), fire("X", "b"))
+	w2 := firingWebhook(resolve("X", "a"), fire("X", "b"), fire("X", "c"))
+	steps := []string{w1, w2, firingWebhook(resolve("X", "b"), fire("X", "c")), firingWebhook(resolve("X", "c"))}
+	for _, moment := range []string{"before", "during", "after"} {
+		t.Run(moment, func(t *testing.T) {
+			// The first two webhooks write the record before their push and
+			// after their rows, so w2's last write is the fourth.
+			store := &recordWrites{Store: state.NewMemoryStore(), before: map[int]func(){}, after: map[int]func(){}}
+			srv, calls, mu := testutil.MockPushWardServer(t)
+			h := handlerWith(t, srv.URL, store)
+			post := func(payload string) {
+				if w := postWith(t, h, "", payload); w.Code != http.StatusOK {
+					t.Errorf("%d %s", w.Code, w.Body.String())
+				}
+			}
+			duplicate := func() { post(w2) }
+			switch moment {
+			case "before":
+				store.before[4] = duplicate
+			case "during":
+				// The duplicate reads before w2's last write lands, and its
+				// own write, if it makes one, waits for it.
+				read, landed, done := make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
+				store.before[4] = func() {
+					store.setRead(read)
+					go func() {
+						defer close(done)
+						duplicate()
+					}()
+					<-read
+					store.setRead(nil)
+				}
+				store.before[5] = func() { <-landed }
+				store.after[4] = func() {
+					close(landed)
+					<-done
+				}
+			case "after":
+				store.after[4] = duplicate
+			}
+			for _, p := range steps {
+				post(p)
+			}
+			ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+			pushes := 0
+			for _, n := range ns {
+				if isPush(n) {
+					pushes++
+				}
+			}
+			if pushes != len(steps) {
+				t.Errorf("%d pushes, want one per webhook and none for the duplicate", pushes)
+			}
+			if _, firing := appsFiring(ns); firing["X"] != 0 {
+				t.Errorf("firing %v after everything resolved", firing)
+			}
+			if open := recordedOpen(t, store, "X"); len(open) > 0 {
+				t.Errorf("recorded as firing in the apps after every alert resolved: %v", open)
+			}
+		})
+	}
+}
+
 // rowsAnswering stands in front of the mock server at url and answers status
 // to every notification without a push, counting them in rows. Everything
 // else reaches the mock server.

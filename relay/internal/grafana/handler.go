@@ -292,11 +292,14 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 				// this group's row goes as it would after its own resolve.
 				h.updateState(ctx, userKey, stateKey, ownSub, currentState, log)
 			}
-			if recs != nil {
-				// Grafana's repeats keep the group's record alive while its
-				// alerts fire, as the last push's row is not.
+			// Grafana's repeats keep the group's record alive while its
+			// alerts fire, as the last push's row is not. A record whose
+			// webhook is still pairing is left to that webhook's last write:
+			// a repeat, such as a second delivery of that webhook, built from
+			// the record as read would write over what the rows recorded.
+			if recs != nil && !recs.inFlight() {
 				recs.next(g, keys, nil, log)
-				h.saveRecord(ctx, userKey, recs, log)
+				h.saveRecord(ctx, userKey, recs, false, log)
 			}
 			log.Debug("alert state unchanged, skipping", "alertname", stateKey)
 			continue
@@ -351,7 +354,7 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 			// Written before the push goes out, so a group that changes the
 			// same instance at the same moment reads what fires here once its
 			// own push is out.
-			h.saveRecord(ctx, userKey, recs, log)
+			h.saveRecord(ctx, userKey, recs, true, log)
 		}
 		if err := ack.Send(ctx, cl, log, req, identity); err != nil {
 			log.Error("failed to send notification", "alertname", alertname, "error", err)
@@ -401,7 +404,7 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 				// A bound of its own, so rows that ran out of time still
 				// leave what they sent recorded.
 				wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedWriteTimeout)
-				h.saveRecord(wctx, userKey, recs, log)
+				h.saveRecord(wctx, userKey, recs, false, log)
 				cancel()
 				return left, failed
 			})
@@ -676,6 +679,12 @@ const (
 	// other groups nothing to read. Groups that many are nearly always
 	// groups of one alert, whose resolved push replaces their firing one.
 	maxNameRecords = 64
+	// pendingFor is how long a record written before its webhook's push went
+	// out stands for a webhook still pairing, unless the webhook's last
+	// write of it came first. Far longer than a webhook takes: a push takes
+	// up to about 30s with retries, and the rows stop pairingWithin after
+	// the webhook arrived.
+	pendingFor = 10 * time.Minute
 )
 
 // pairingWithin is how long after its webhook arrived a pairing row still
@@ -779,6 +788,9 @@ type groupRecord struct {
 	// record of another group, written before, still lists them firing: one
 	// whose group a policy change ended, say.
 	Gone map[string]int64 `json:"gone,omitempty"`
+	// Pending marks the record a webhook writes before its push goes out,
+	// which it writes again once its pairing rows are sent.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // keyRecord is what a group has under one instance key.
@@ -937,6 +949,13 @@ type nameRecords struct {
 	// trimmed reports that a read of the records left some out, as the name
 	// held more than maxNameRecords.
 	trimmed bool
+}
+
+// inFlight reports whether the group's record as read is one a webhook wrote
+// before its push went out, which that webhook may still be pairing.
+func (rs *nameRecords) inFlight() bool {
+	r := rs.all[rs.sub]
+	return r != nil && r.Pending && time.Now().UnixNano()-r.At < int64(pendingFor)
 }
 
 // open and fires answer records.open and records.fires for an instance key.
@@ -1127,10 +1146,12 @@ func (h *Handler) reread(ctx context.Context, userKey string, rs *nameRecords, l
 }
 
 // saveRecord stores the group's record for StaleTimeout once pruned, or
-// deletes its row when nothing is left in it.
-func (h *Handler) saveRecord(ctx context.Context, userKey string, rs *nameRecords, log *slog.Logger) {
+// deletes its row when nothing is left in it. pending marks the write a
+// webhook makes before its push goes out.
+func (h *Handler) saveRecord(ctx context.Context, userKey string, rs *nameRecords, pending bool, log *slog.Logger) {
 	rs.prune()
 	r := rs.all[rs.sub]
+	r.Pending = pending
 	if len(r.Keys) == 0 && len(r.Gone) == 0 {
 		if !rs.stored {
 			return
