@@ -238,8 +238,9 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 	// pairing sends each alert name's pairing rows once every push of the
 	// webhook went out, so near the end of the account's quota the rows of
 	// one name do not use up what a later name's push needs. Each takes the
-	// context its rows go out on, and with skip only counts them.
-	var pairing []func(ctx context.Context, skip bool) (rowsLeft, bool)
+	// contexts its rows go out on and its record is written on, and with
+	// skip only counts the rows.
+	var pairing []func(rctx, writes context.Context, skip bool) (rowsLeft, bool)
 	// full lists the alert names whose groups past maxNameRecords go
 	// unpaired in this webhook, logged once at its end.
 	var full []string
@@ -401,7 +402,7 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 			if named != nil && !recs.mark(named, stamp(), firing) {
 				log.Warn("open keys capped, instance not recorded", "alertname", alertname, "cap", maxRecordKeys)
 			}
-			pairing = append(pairing, func(rctx context.Context, skip bool) (left rowsLeft, failed bool) {
+			pairing = append(pairing, func(rctx, writes context.Context, skip bool) (left rowsLeft, failed bool) {
 				if skip {
 					left.count(pairingRows(recs, g, keys, named, older, firing), maxPairingRows)
 				} else {
@@ -410,9 +411,9 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 				if recs.trimmed {
 					markFull(alertname)
 				}
-				// A bound of its own, so rows that ran out of time still
-				// leave what they sent recorded.
-				wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedWriteTimeout)
+				// Not on the rows' context, so rows that ran out of time
+				// still leave what they sent recorded.
+				wctx, cancel := context.WithTimeout(writes, detachedWriteTimeout)
 				h.saveRecord(wctx, userKey, recs, false, log)
 				cancel()
 				return left, failed
@@ -438,14 +439,24 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 	// out of retries or time, the rows after it would fail the same way and
 	// are only counted.
 	rctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), arrived.Add(pairingWithin))
+	// The record writes after the rows share a bound of their own. When the
+	// pushes alone ran close to it, the writes still get lateRecordsWithin:
+	// a record left unwritten loses which instance its push named, and the
+	// answer cannot come before the pushes anyway.
+	recordsBy := arrived.Add(recordsWithin)
+	if late := time.Now().Add(lateRecordsWithin); late.After(recordsBy) {
+		recordsBy = late
+	}
+	writes, wcancel := context.WithDeadline(context.WithoutCancel(ctx), recordsBy)
 	var left rowsLeft
 	failed := false
 	for _, send := range pairing {
-		l, f := send(rctx, failed)
+		l, f := send(rctx, writes, failed)
 		left.add(l)
 		failed = failed || f
 	}
 	cancel()
+	wcancel()
 	if failed {
 		log.Warn("pairing rows dropped after a failed one", "rows", left.firing+left.resolved,
 			"instances_left_firing", left.firing, "instances_left_resolved", left.resolved)
@@ -697,13 +708,22 @@ const (
 )
 
 // pairingWithin is how long after its webhook arrived a pairing row still
-// goes out, so the answer to Grafana, which waits for the rows, stays inside
-// the server's 30s WriteTimeout with room for the records written after
-// them. A row takes milliseconds, but one send can retry for 30s (the client
-// pool's 20s retry budget plus a 10s request); one cut off by the bound is
-// not sent, nor are the rows after it, and their instances stay counted as
-// they were. A var so tests can shorten it.
-var pairingWithin = 20 * time.Second
+// goes out, and recordsWithin how long the record writes that follow the rows
+// may still run, so the answer to Grafana, which waits for both, stays inside
+// the server's 30s WriteTimeout however long a row retries or the store takes
+// to write. A row takes milliseconds, but one send can retry for 30s (the
+// client pool's 20s retry budget plus a 10s request); one cut off by the
+// bound is not sent, nor are the rows after it, and their instances stay
+// counted as they were. Vars so tests can shorten them.
+var (
+	pairingWithin = 20 * time.Second
+	recordsWithin = 27 * time.Second
+)
+
+// lateRecordsWithin is how long the record writes after the rows still get
+// when the pushes of their webhook alone ran past recordsWithin or close to
+// it. A write takes milliseconds.
+const lateRecordsWithin = time.Second
 
 // detachedWriteTimeout bounds a state write made after the caller may have
 // gone.

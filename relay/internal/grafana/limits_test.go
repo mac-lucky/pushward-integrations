@@ -373,21 +373,50 @@ func rowsAnswering(t *testing.T, url string, status int, rows *atomic.Int32) *ht
 	return srv
 }
 
+// pushesTaking stands in front of the server at url and passes each push on
+// d late. Everything else reaches the server at once.
+func pushesTaking(t *testing.T, url string, d time.Duration) *httptest.Server {
+	t.Helper()
+	target, err := neturl.Parse(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/notifications" {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var n pushward.SendNotificationRequest
+			if json.Unmarshal(body, &n) == nil && isPush(n) {
+				time.Sleep(d)
+			}
+			r.Body = io.NopCloser(strings.NewReader(string(body)))
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 // A pairing row that keeps failing, which the client retries with backoff,
-// stops pairingWithin after the webhook arrived, so Grafana gets its answer
-// before the server's WriteTimeout though the push went through. The row cut
-// off is logged.
+// stops pairingWithin after the webhook arrived, not after the pushes, so
+// Grafana gets its answer before the server's WriteTimeout though a push
+// took long to go through. The row cut off is logged.
 func TestPairingRowRetriesStopInTime(t *testing.T) {
 	prev := pairingWithin
-	pairingWithin = 1500 * time.Millisecond
+	pairingWithin = 2500 * time.Millisecond
 	t.Cleanup(func() { pairingWithin = prev })
+	const pushTakes = 2 * time.Second
 	store := state.NewMemoryStore()
 	srv, calls, mu := testutil.MockPushWardServer(t)
 	if w := postWith(t, handlerWith(t, srv.URL, store), "", firingWebhook(fire("X", "a"), fire("X", "b"))); w.Code != http.StatusOK {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 	var rows atomic.Int32
-	h := handlerWith(t, rowsAnswering(t, srv.URL, http.StatusServiceUnavailable, &rows).URL, store)
+	h := handlerWith(t, rowsAnswering(t, pushesTaking(t, srv.URL, pushTakes).URL, http.StatusServiceUnavailable, &rows).URL, store)
 	logs := captureLogs(t)
 	start := time.Now()
 	w := postWith(t, h, "", firingWebhook(resolve("X", "a"), fire("X", "b")))
@@ -395,8 +424,10 @@ func TestPairingRowRetriesStopInTime(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
-	// Without the bound the client's backoff alone takes 7.5s or more.
-	if took > pairingWithin+3*time.Second {
+	// Without the bound the client's backoff alone takes 7.5s or more, and
+	// with one counted from the end of the push the answer comes pushTakes
+	// later than with one counted from the webhook's arrival.
+	if took > pairingWithin+pushTakes/2 {
 		t.Errorf("answered after %s, want about %s", took, pairingWithin)
 	}
 	if rows.Load() == 0 {
@@ -407,6 +438,89 @@ func TestPairingRowRetriesStopInTime(t *testing.T) {
 	}
 	if out := logs.String(); !strings.Contains(out, "failed to send pairing row") || !strings.Contains(out, context.DeadlineExceeded.Error()) {
 		t.Errorf("row cut off not logged: %s", out)
+	}
+}
+
+// slowRecordWrites holds each write of a group record made under a deadline,
+// as the writes after the pairing rows are, until that deadline passes: a
+// store too slow to take them.
+type slowRecordWrites struct{ state.Store }
+
+func (s slowRecordWrites) Set(ctx context.Context, provider, userKey, key, subKey string, value json.RawMessage, ttl time.Duration) error {
+	if _, ok := ctx.Deadline(); ok && strings.HasPrefix(subKey, recordSubPrefix) {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.Store.Set(ctx, provider, userKey, key, subKey, value, ttl)
+}
+
+// The record writes after the pairing rows share one bound, counted from the
+// webhook's arrival, so a row that keeps failing followed by a store too slow
+// to take the record of each alert name still leaves Grafana its answer
+// before the server's WriteTimeout. The writes cut off are logged.
+func TestRecordWritesAfterTheRowsStopInTime(t *testing.T) {
+	prevRows, prevRecords := pairingWithin, recordsWithin
+	pairingWithin, recordsWithin = 2500*time.Millisecond, 3*time.Second
+	t.Cleanup(func() { pairingWithin, recordsWithin = prevRows, prevRecords })
+	const pushTakes = 700 * time.Millisecond
+	store := state.NewMemoryStore()
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	fired := firingWebhook(fire("X", "a"), fire("X", "b"), fire("Y", "c"), fire("Y", "d"), fire("Z", "e"), fire("Z", "f"))
+	if w := postWith(t, handlerWith(t, srv.URL, store), "", fired); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	var rows atomic.Int32
+	h := handlerWith(t, rowsAnswering(t, pushesTaking(t, srv.URL, pushTakes).URL, http.StatusServiceUnavailable, &rows).URL, slowRecordWrites{store})
+	logs := captureLogs(t)
+	start := time.Now()
+	// Each name's push names its firing instance, and a, c and e need a row.
+	w := postWith(t, h, "", firingWebhook(resolve("X", "a"), fire("X", "b"), resolve("Y", "c"), fire("Y", "d"), resolve("Z", "e"), fire("Z", "f")))
+	took := time.Since(start)
+	if w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	// Without the shared bound each of the three writes waits out a bound of
+	// its own, 5s, and with one counted from the end of the pushes the
+	// answer comes their 2.1s later.
+	if took > recordsWithin+time.Second {
+		t.Errorf("answered after %s, want about %s", took, recordsWithin)
+	}
+	if n := rows.Load(); n == 0 {
+		t.Error("a's row was never tried")
+	}
+	if ns := acktest.Notifications(t, testutil.GetCalls(calls, mu)); len(ns) != 6 {
+		t.Errorf("%d notifications, want the three pushes of each webhook", len(ns))
+	}
+	if n := strings.Count(logs.String(), "failed to store alert record"); n != 3 {
+		t.Errorf("%d record writes cut off logged, want 3: %s", n, logs)
+	}
+}
+
+// A webhook whose push alone took longer than recordsWithin still writes its
+// record after it, as one no webhook is pairing and with the instance its
+// push named, so the next change of the group pairs that instance.
+func TestRecordWrittenAfterALatePush(t *testing.T) {
+	prevRows, prevRecords := pairingWithin, recordsWithin
+	pairingWithin, recordsWithin = 300*time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() { pairingWithin, recordsWithin = prevRows, prevRecords })
+	store := ctxStore{state.NewMemoryStore()}
+	srv, _, _ := testutil.MockPushWardServer(t)
+	h := handlerWith(t, pushesTaking(t, srv.URL, 700*time.Millisecond).URL, store)
+	if w := postWith(t, h, "", firingWebhook(fire("X", "a"), fire("X", "b"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	rows, err := store.GetGroup(context.Background(), "grafana", testKey, text.SlugHash("grafana", "X", 6))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs := decodeRecords(rows, "", slog.Default())
+	if len(rs) != 1 {
+		t.Fatalf("%d records, want the group's", len(rs))
+	}
+	for _, r := range rs {
+		if r.Pending || r.Keys[hashID("a")].Sent == 0 || !r.Keys[hashID("a")].Open {
+			t.Errorf("record = %+v, want it written after the push with a filed as firing", r)
+		}
 	}
 }
 
