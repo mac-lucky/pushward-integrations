@@ -359,6 +359,15 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 		if err := ack.Send(ctx, cl, log, req, identity); err != nil {
 			log.Error("failed to send notification", "alertname", alertname, "error", err)
 			apiErr = err
+			if recs != nil {
+				// No rows follow, so the record is written again as one no
+				// webhook is pairing, which a repeat before Grafana's retry
+				// builds again. Detached, as the push may have ended with
+				// the caller gone.
+				wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedWriteTimeout)
+				h.saveRecord(wctx, userKey, recs, false, log)
+				cancel()
+			}
 			// With no last push read (none, or the read failed) there are no
 			// alerts to keep, and writing over a row that was not read would
 			// drop the ones acknowledged repeats compare against.
@@ -789,7 +798,8 @@ type groupRecord struct {
 	// whose group a policy change ended, say.
 	Gone map[string]int64 `json:"gone,omitempty"`
 	// Pending marks the record a webhook writes before its push goes out,
-	// which it writes again once its pairing rows are sent.
+	// which it writes again once its pairing rows are sent or its push
+	// failed.
 	Pending bool `json:"pending,omitempty"`
 }
 

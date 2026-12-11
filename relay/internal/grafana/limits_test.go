@@ -304,6 +304,44 @@ func TestDuplicateDeliveryKeepsWhatThePairingRecorded(t *testing.T) {
 	}
 }
 
+// A push that fails leaves its group's record as one no webhook is pairing,
+// so a repeat that follows before Grafana's retry builds it again from what it
+// lists. Here the group flaps back to what it pushed last, and the other
+// group's resolve on the same host is then followed by the row that shows it
+// firing again, as the first group still fires there.
+func TestFailedPushLeavesItsRecordToARepeat(t *testing.T) {
+	labels := groupLabelSets[0].labels
+	store := state.NewMemoryStore()
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerWith(t, srv.URL, store)
+	refused := handlerWith(t, refusingServer(t, srv.URL, isPush).URL, store)
+	for i, step := range []struct {
+		h      http.Handler
+		mount  string
+		alerts []ga
+		ok     bool
+		want   int
+	}{
+		{h, "data", []ga{gf("a/data")}, true, 1},
+		{h, "root", []ga{gf("a/root"), gf("b/root")}, true, 1},
+		{refused, "root", []ga{gr("a/root"), gf("b/root")}, false, 1},
+		// The last push of X again: a repeat, which sends nothing.
+		{h, "root", []ga{gf("a/root"), gf("b/root")}, true, 1},
+		{h, "data", []ga{gr("a/data")}, true, 1},
+		{h, "root", []ga{gr("a/root"), gr("b/root")}, true, 0},
+	} {
+		if w := postWith(t, step.h, "", groupWebhook(labels, step.mount, step.alerts...)); (w.Code == http.StatusOK) != step.ok {
+			t.Fatalf("step %d: %d %s", i+1, w.Code, w.Body.String())
+		}
+		if _, firing := appsFiring(acktest.Notifications(t, testutil.GetCalls(calls, mu))); firing["X"] != step.want {
+			t.Errorf("step %d: apps count X firing %d times, want %d (%v)", i+1, firing["X"], step.want, firing)
+		}
+	}
+	if open := recordedOpen(t, store, "X"); len(open) > 0 {
+		t.Errorf("recorded as firing in the apps after every alert resolved: %v", open)
+	}
+}
+
 // rowsAnswering stands in front of the mock server at url and answers status
 // to every notification without a push, counting them in rows. Everything
 // else reaches the mock server.
