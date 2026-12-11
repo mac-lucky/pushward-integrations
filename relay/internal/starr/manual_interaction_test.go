@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/mac-lucky/pushward-integrations/shared/pushward"
 	"github.com/mac-lucky/pushward-integrations/shared/testutil"
@@ -257,6 +259,40 @@ func TestManualInteractionPush(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assertNotification(t, onlyNotification(t, tc.route, tc.payload), tc.want)
+		})
+	}
+}
+
+// However long the reason Radarr or Sonarr sends, or the release name, the
+// push stays inside the 4096 characters the API takes for a body: the reason
+// is cut to 500 characters and the release name to 200, on the media thread
+// and on the unmatched push.
+func TestManualInteractionBodyBounded(t *testing.T) {
+	reason := strings.Repeat("No files found are eligible for import. ", 150)
+	release := strings.Repeat("Some.Very.Long.Release.Name.", 120)
+	info := `"downloadInfo":{"quality":"HDTV-1080p","title":"` + release + `"},
+		"downloadStatusMessages":[{"title":"x","messages":["` + reason + `"]}]`
+	cut := text.Truncate(strings.TrimSpace(reason), 500)
+	for _, tc := range []struct {
+		name, payload, body string
+	}{
+		{
+			"media thread",
+			`{"eventType":"ManualInteractionRequired","downloadId":"dl-1",
+				"series":{"id":1,"title":"Breaking Bad","tvdbId":81189},
+				"episodes":[{"id":67,"episodeNumber":5,"seasonNumber":2}],` + info + `}`,
+			"Import needs attention" + text.SepDot + cut + "\n" + text.Truncate(release, 200),
+		},
+		{"unmatched", `{"eventType":"ManualInteractionRequired","downloadId":"dl-1",` + info + `}`, cut},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := onlyNotification(t, "/sonarr", tc.payload)
+			if n := utf8.RuneCountInString(got.Body); n > 4096 {
+				t.Fatalf("body of %d characters", n)
+			}
+			if got.Body != tc.body {
+				t.Errorf("body\n got %q\nwant %q", got.Body, tc.body)
+			}
 		})
 	}
 }

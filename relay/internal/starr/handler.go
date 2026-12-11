@@ -369,6 +369,13 @@ func manualInteractionReason(p *ManualInteractionPayload) string {
 
 const manualInteractionDefaultReason = "Import requires manual interaction"
 
+// A manual-interaction push cuts the reason and the release name it shows, so
+// that its body stays well inside the 4096 characters the API takes.
+const (
+	manualInteractionReasonLen  = 500
+	manualInteractionReleaseLen = 200
+)
+
 // mediaRef is what a push takes from the series or movie a webhook names: the
 // media's thread, the line that names it, the title metadata the apps head the
 // thread's group with, and the poster.
@@ -389,7 +396,7 @@ func manualInteractionBody(reason, release string) string {
 		body += text.SepDot + reason
 	}
 	if release != "" && !strings.Contains(reason, release) {
-		body += "\n" + release
+		body += "\n" + text.Truncate(release, manualInteractionReleaseLen)
 	}
 	return body
 }
@@ -400,7 +407,7 @@ func manualInteractionBody(reason, release string) string {
 // on that series' or movie's thread with its title and poster, so it stacks
 // with the media's other pushes; without it, on the provider's own thread.
 func (h *Handler) handleManualInteractionNotify(ctx context.Context, userKey string, log *slog.Logger, provider string, p *ManualInteractionPayload, media *mediaRef) error {
-	reason := manualInteractionReason(p)
+	reason := text.Truncate(manualInteractionReason(p), manualInteractionReasonLen)
 	id := manualInteractionCollapseID(provider, p.DownloadID)
 	req := pushward.SendNotificationRequest{
 		Title:      text.Capitalize(provider),
