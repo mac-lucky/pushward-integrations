@@ -218,6 +218,7 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 	Body grafanaPayload
 },
 ) (*humautil.WebhookResponse, error) {
+	arrived := time.Now()
 	ctx = metrics.WithProvider(ctx, "grafana")
 	userKey := auth.KeyFromContext(ctx)
 	log := slog.With("tenant", auth.KeyHash(userKey))
@@ -237,8 +238,16 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 	// pairing sends each alert name's pairing rows once every push of the
 	// webhook went out, so near the end of the account's quota the rows of
 	// one name do not use up what a later name's push needs. Each takes the
-	// context its rows go out on.
-	var pairing []func(context.Context)
+	// context its rows go out on, and with skip only counts them.
+	var pairing []func(ctx context.Context, skip bool) (rowsLeft, bool)
+	// full lists the alert names whose groups past maxNameRecords go
+	// unpaired in this webhook, logged once at its end.
+	var full []string
+	markFull := func(alertname string) {
+		if !slices.Contains(full, alertname) {
+			full = append(full, alertname)
+		}
+	}
 	for _, alertname := range groupOrder {
 		g := groups[alertname]
 
@@ -271,7 +280,11 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 				h.updateState(ctx, userKey, stateKey, ownSub, currentState, log)
 			}
 		} else {
-			prev, recs = h.loadLast(ctx, userKey, stateKey, recordSub(input.Body.GroupKey), log)
+			var past bool
+			prev, recs, past = h.loadLast(ctx, userKey, stateKey, recordSub(input.Body.GroupKey), log)
+			if past {
+				markFull(alertname)
+			}
 		}
 		if currentState.equals(prev) {
 			if ov.Retract() && !firing {
@@ -376,13 +389,21 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 			if named != nil && !recs.mark(named, stamp(), firing) {
 				log.Warn("open keys capped, instance not recorded", "alertname", alertname, "cap", maxRecordKeys)
 			}
-			pairing = append(pairing, func(rctx context.Context) {
-				h.sendPairingRows(rctx, cl, log, userKey, recs, g, keys, named, older, firing)
+			pairing = append(pairing, func(rctx context.Context, skip bool) (left rowsLeft, failed bool) {
+				if skip {
+					left.count(pairingRows(recs, g, keys, named, older, firing), maxPairingRows)
+				} else {
+					left, failed = h.sendPairingRows(rctx, cl, log, userKey, recs, g, keys, named, older, firing)
+				}
+				if recs.trimmed {
+					markFull(alertname)
+				}
 				// A bound of its own, so rows that ran out of time still
 				// leave what they sent recorded.
 				wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachedWriteTimeout)
 				h.saveRecord(wctx, userKey, recs, log)
 				cancel()
+				return left, failed
 			})
 		}
 
@@ -401,12 +422,25 @@ func (h *Handler) handleWebhook(ctx context.Context, input *struct {
 	}
 	// Detached: Grafana may have hung up by now, say while a later name's
 	// push waited on retries, and its retry skips the pushes already sent,
-	// so nothing else would send their rows.
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pairingTimeout)
+	// so nothing else would send their rows. Once one row is refused or runs
+	// out of retries or time, the rows after it would fail the same way and
+	// are only counted.
+	rctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), arrived.Add(pairingWithin))
+	var left rowsLeft
+	failed := false
 	for _, send := range pairing {
-		send(rctx)
+		l, f := send(rctx, failed)
+		left.add(l)
+		failed = failed || f
 	}
 	cancel()
+	if failed {
+		log.Warn("pairing rows dropped after a failed one", "rows", left.firing+left.resolved,
+			"instances_left_firing", left.firing, "instances_left_resolved", left.resolved)
+	}
+	if len(full) > 0 {
+		log.Warn("alert records full, groups past the cap left unpaired", "alertnames", full, "cap", maxNameRecords)
+	}
 
 	// The loop above keeps going after a failure, so apiErr holds the last one.
 	// Any of them being an upstream refusal of this caller's key means the rest
@@ -467,19 +501,26 @@ func (h *Handler) buildState(g *alertGroup) *alertGroupState {
 // loadLast returns the alert name's last push, or nil when there is none, and
 // the records of its notification groups as the group at sub reads them. Both
 // are nil when the rows cannot be read. A nil last push compares as changed,
-// so a store error never drops a notification.
-func (h *Handler) loadLast(ctx context.Context, userKey, stateKey, sub string, log *slog.Logger) (*alertGroupState, *nameRecords) {
+// so a store error never drops a notification. full reports that groups past
+// maxNameRecords go unpaired: this one, which then gets no record and a nil
+// recs, as the name holds that many records and none is its own, or others
+// left out of recs.
+func (h *Handler) loadLast(ctx context.Context, userKey, stateKey, sub string, log *slog.Logger) (last *alertGroupState, recs *nameRecords, full bool) {
 	rows, err := h.store.GetGroup(ctx, "grafana", userKey, stateKey)
 	if err != nil {
 		log.Warn("failed to read alert state", "key", stateKey, "error", err)
-		return nil, nil
+		return nil, nil, false
 	}
-	var last *alertGroupState
 	if raw, ok := rows[""]; ok {
 		last = decodeState(raw, stateKey, log)
 	}
 	_, stored := rows[sub]
-	return last, &nameRecords{stateKey: stateKey, sub: sub, all: decodeRecords(rows, stateKey, log), stored: stored}
+	if !stored && len(recordSubs(rows)) >= maxNameRecords {
+		return last, nil, true
+	}
+	trimmed := trimRecords(rows, sub)
+	recs = &nameRecords{stateKey: stateKey, sub: sub, all: decodeRecords(rows, stateKey, log), stored: stored, trimmed: trimmed}
+	return last, recs, trimmed
 }
 
 func decodeState(raw json.RawMessage, stateKey string, log *slog.Logger) *alertGroupState {
@@ -628,13 +669,23 @@ const (
 	// resolved for the records of other groups.
 	maxRecordKeys   = 256
 	maxRecordAlerts = 256
-	// pairingTimeout bounds a webhook's pairing rows, which run detached
-	// from the caller. A row takes milliseconds, but one send can retry for
-	// 30s (the client pool's 20s retry budget plus a 10s request), and the
-	// rows of the names after it then fail. Their instances stay counted as
-	// they were.
-	pairingTimeout = 30 * time.Second
+	// maxNameRecords caps the group records an alert name holds, and so the
+	// records each of its webhooks reads and decodes. A group without one
+	// when the name holds that many gets none: its pushes go out as they
+	// would without records, and it sends no pairing rows and leaves the
+	// other groups nothing to read. Groups that many are nearly always
+	// groups of one alert, whose resolved push replaces their firing one.
+	maxNameRecords = 64
 )
+
+// pairingWithin is how long after its webhook arrived a pairing row still
+// goes out, so the answer to Grafana, which waits for the rows, stays inside
+// the server's 30s WriteTimeout with room for the records written after
+// them. A row takes milliseconds, but one send can retry for 30s (the client
+// pool's 20s retry budget plus a 10s request); one cut off by the bound is
+// not sent, nor are the rows after it, and their instances stay counted as
+// they were. A var so tests can shorten it.
+var pairingWithin = 20 * time.Second
 
 // detachedWriteTimeout bounds a state write made after the caller may have
 // gone.
@@ -764,6 +815,35 @@ func stamp() int64 {
 	}
 }
 
+// recordSubs lists the sub keys of the group records among an alert name's
+// rows.
+func recordSubs(rows map[string]json.RawMessage) []string {
+	var subs []string
+	for sub := range rows {
+		if strings.HasPrefix(sub, recordSubPrefix) {
+			subs = append(subs, sub)
+		}
+	}
+	return subs
+}
+
+// trimRecords drops from an alert name's rows the group records past
+// maxNameRecords, which a name holds only when groups posted their first
+// webhooks at the same moment. It keeps the one at own and, of the others,
+// the first by sub key, so every webhook of the name keeps the same ones, and
+// reports whether it dropped any.
+func trimRecords(rows map[string]json.RawMessage, own string) bool {
+	others := slices.DeleteFunc(recordSubs(rows), func(sub string) bool { return sub == own })
+	if len(others) < maxNameRecords {
+		return false
+	}
+	slices.Sort(others)
+	for _, sub := range others[maxNameRecords-1:] {
+		delete(rows, sub)
+	}
+	return true
+}
+
 // decodeRecords reads the group records among an alert name's rows. One in
 // an unexpected shape reads as empty.
 func decodeRecords(rows map[string]json.RawMessage, stateKey string, log *slog.Logger) records {
@@ -854,6 +934,9 @@ type nameRecords struct {
 	all records
 	// stored reports that the store holds a row at sub.
 	stored bool
+	// trimmed reports that a read of the records left some out, as the name
+	// held more than maxNameRecords.
+	trimmed bool
 }
 
 // open and fires answer records.open and records.fires for an instance key.
@@ -1034,6 +1117,10 @@ func (h *Handler) reread(ctx context.Context, userKey string, rs *nameRecords, l
 		log.Warn("failed to read alert state", "key", rs.stateKey, "error", err)
 		return
 	}
+	delete(rows, rs.sub)
+	if trimRecords(rows, rs.sub) {
+		rs.trimmed = true
+	}
 	all := decodeRecords(rows, rs.stateKey, log)
 	all[rs.sub] = rs.all[rs.sub]
 	rs.all = all
@@ -1103,60 +1190,50 @@ func carriedOver(prev *alertGroupState, g *alertGroup) (pinned, older *instanceK
 	return nil, nil
 }
 
-// sendPairingRows sends the pairing rows of g, notifications without a push,
-// and records each in the group's record. The instance the push named
-// resolved gets one that reads as firing when an alert of another group
-// still fires there. older, the key a push from before the group records
-// named, gets a resolved one unless the push names it too. Each other
-// instance of g that the apps count as firing, has nothing firing in any
-// group and is not the one the push names gets a resolved one. The records of
-// the other groups are read first, since a group that changes an instance at
-// the same moment writes its record before its push, and again after the
-// rows: one that what they then say contradicts is followed by its opposite.
-func (h *Handler) sendPairingRows(ctx context.Context, cl *pushward.Client, log *slog.Logger, userKey string, rs *nameRecords, g *alertGroup, keys instanceKeys, named, older *instanceKey, pushFiring bool) {
-	if len(g.resolved) > 0 || older != nil {
-		h.reread(ctx, userKey, rs, log)
-	}
-	ov := overrides.FromContext(ctx)
-	type row struct {
-		k      *instanceKey
-		firing bool
-	}
-	var rows []row
-	left := maxPairingRows
-	send := func(req pushward.SendNotificationRequest, k *instanceKey, firing bool) bool {
-		if left == 0 {
-			// A resolved row left out leaves its instance counted as
-			// firing, a firing one as resolved.
-			msg := "pairing rows capped, instances left firing in the apps"
-			if firing {
-				msg = "pairing rows capped, instances left resolved in the apps"
-			}
-			log.Warn(msg, "alertname", g.alertname, "cap", maxPairingRows)
-			return false
+// pairingRow is a notification without a push that files k as firing or,
+// unless firing, as resolved. older marks the row of the key a push from
+// before the group records named.
+type pairingRow struct {
+	k      *instanceKey
+	firing bool
+	older  bool
+}
+
+// rowsLeft counts pairing rows not sent after one failed, by how the apps
+// then count their instances: as firing for a resolved row, as resolved for
+// a firing one.
+type rowsLeft struct{ firing, resolved int }
+
+func (l *rowsLeft) add(o rowsLeft) {
+	l.firing += o.firing
+	l.resolved += o.resolved
+}
+
+// count adds the first n of rows.
+func (l *rowsLeft) count(rows []pairingRow, n int) {
+	for _, r := range rows[:min(n, len(rows))] {
+		if r.firing {
+			l.resolved++
+		} else {
+			l.firing++
 		}
-		left--
-		req.Push = pushward.BoolPtr(false)
-		req.Level = ov.LevelOr(req.Level)
-		if err := cl.SendNotification(ctx, req); err != nil {
-			log.Warn("failed to send pairing row", "alertname", g.alertname, "error", err)
-			// Out of time, the rest would fail the same way.
-			return ctx.Err() == nil
-		}
-		if !rs.mark(k, stamp(), firing) {
-			log.Warn("open keys capped, instance not recorded", "alertname", g.alertname, "cap", maxRecordKeys)
-		}
-		rows = append(rows, row{k, firing})
-		return true
 	}
-	resolved := func(k *instanceKey) pushward.SendNotificationRequest {
-		return h.buildSingleNotification(&alertGroup{alertname: g.alertname, resolved: []alert{k.alert}})
-	}
+}
+
+// pairingRows lists the pairing rows of g, notifications without a push, in
+// the order they go out. The instance the push named resolved gets one that
+// reads as firing when an alert of another group still fires there. older,
+// the key a push from before the group records named, gets a resolved one
+// unless the push names it too. Each other instance of g that the apps count
+// as firing, has nothing firing in any group and is not the one the push
+// names gets a resolved one.
+func pairingRows(rs *nameRecords, g *alertGroup, keys instanceKeys, named, older *instanceKey, pushFiring bool) []pairingRow {
+	var rows []pairingRow
 	if named != nil && !pushFiring && rs.fires(named.value) {
-		send(firingRow(g, named), named, true)
+		rows = append(rows, pairingRow{k: named, firing: true})
 	}
 	if older != nil && (named == nil || named.value != older.value) {
-		send(olderRow(g, older), older, false)
+		rows = append(rows, pairingRow{k: older, older: true})
 	} else {
 		older = nil
 	}
@@ -1165,27 +1242,76 @@ func (h *Handler) sendPairingRows(ctx context.Context, cl *pushward.Client, log 
 		if k.firing || k == named || (older != nil && k.value == older.value) || !rs.open(k.value) || rs.fires(k.value) {
 			continue
 		}
-		if !send(resolved(k), k, false) {
-			break
+		rows = append(rows, pairingRow{k: k})
+	}
+	return rows
+}
+
+// sendPairingRows sends the pairing rows of g and records each in the group's
+// record. The records of the other groups are read first, since a group that
+// changes an instance at the same moment writes its record before its push,
+// and again after the rows: one that what they then say contradicts is
+// followed by its opposite. A row that fails, refused or out of retries or
+// time, stops the rest, and left counts those the cap would have let
+// through.
+func (h *Handler) sendPairingRows(ctx context.Context, cl *pushward.Client, log *slog.Logger, userKey string, rs *nameRecords, g *alertGroup, keys instanceKeys, named, older *instanceKey, pushFiring bool) (left rowsLeft, failed bool) {
+	if len(g.resolved) > 0 || older != nil {
+		h.reread(ctx, userKey, rs, log)
+	}
+	ov := overrides.FromContext(ctx)
+	budget := maxPairingRows
+	// send sends rows in order and returns those it sent.
+	send := func(rows []pairingRow) []pairingRow {
+		var sent []pairingRow
+		for i, r := range rows {
+			if budget == 0 {
+				// A resolved row left out leaves its instance counted as
+				// firing, a firing one as resolved.
+				msg := "pairing rows capped, instances left firing in the apps"
+				if r.firing {
+					msg = "pairing rows capped, instances left resolved in the apps"
+				}
+				log.Warn(msg, "alertname", g.alertname, "cap", maxPairingRows)
+				break
+			}
+			budget--
+			var req pushward.SendNotificationRequest
+			switch {
+			case r.firing:
+				req = firingRow(g, r.k)
+			case r.older:
+				req = olderRow(g, r.k)
+			default:
+				req = h.buildSingleNotification(&alertGroup{alertname: g.alertname, resolved: []alert{r.k.alert}})
+			}
+			req.Push = pushward.BoolPtr(false)
+			req.Level = ov.LevelOr(req.Level)
+			if err := cl.SendNotification(ctx, req); err != nil {
+				log.Warn("failed to send pairing row", "alertname", g.alertname, "error", err)
+				failed = true
+				left.count(rows[i+1:], budget)
+				break
+			}
+			if !rs.mark(r.k, stamp(), r.firing) {
+				log.Warn("open keys capped, instance not recorded", "alertname", g.alertname, "cap", maxRecordKeys)
+			}
+			sent = append(sent, r)
 		}
+		return sent
 	}
-	if len(rows) == 0 {
-		return
+	sent := send(pairingRows(rs, g, keys, named, older, pushFiring))
+	if failed || len(sent) == 0 {
+		return left, failed
 	}
-	sent := rows
 	h.reread(ctx, userKey, rs, log)
+	var opposite []pairingRow
 	for _, r := range sent {
-		if rs.fires(r.k.value) == r.firing {
-			continue
-		}
-		req := firingRow(g, r.k)
-		if r.firing {
-			req = resolved(r.k)
-		}
-		if !send(req, r.k, !r.firing) {
-			break
+		if rs.fires(r.k.value) != r.firing {
+			opposite = append(opposite, pairingRow{k: r.k, firing: !r.firing})
 		}
 	}
+	send(opposite)
+	return left, failed
 }
 
 // firingRow is the pairing row that files k as firing again after a

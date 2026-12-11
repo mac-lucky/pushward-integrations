@@ -1,0 +1,297 @@
+package grafana
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	neturl "net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mac-lucky/pushward-integrations/relay/internal/ack/acktest"
+	"github.com/mac-lucky/pushward-integrations/relay/internal/client"
+	"github.com/mac-lucky/pushward-integrations/relay/internal/state"
+	"github.com/mac-lucky/pushward-integrations/shared/pushward"
+	"github.com/mac-lucky/pushward-integrations/shared/testutil"
+	"github.com/mac-lucky/pushward-integrations/shared/text"
+)
+
+// groupReadCount counts the GetGroup calls of a webhook and the most rows one
+// of them returned.
+type groupReadCount struct {
+	state.Store
+	mu          sync.Mutex
+	reads, most int
+}
+
+func (s *groupReadCount) GetGroup(ctx context.Context, provider, userKey, key string) (map[string]json.RawMessage, error) {
+	rows, err := s.Store.GetGroup(ctx, provider, userKey, key)
+	s.mu.Lock()
+	s.reads++
+	s.most = max(s.most, len(rows))
+	s.mu.Unlock()
+	return rows, err
+}
+
+// take returns the counts since the last take and starts them over.
+func (s *groupReadCount) take() (reads, most int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reads, most = s.reads, s.most
+	s.reads, s.most = 0, 0
+	return reads, most
+}
+
+// recordRows counts the group records the store holds for alertname.
+func recordRows(t *testing.T, store state.Store, alertname string) int {
+	t.Helper()
+	rows, err := store.GetGroup(context.Background(), "grafana", testKey, text.SlugHash("grafana", alertname, 6))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for sub := range rows {
+		if strings.HasPrefix(sub, recordSubPrefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// ownGroup is the webhook of a group of one alert, keyed by its instance, as
+// a policy grouped by instance sends.
+func ownGroup(a fa) string {
+	return strings.Replace(firingWebhook(a), `"{}:{}"`, `"`+a.instance+`"`, 1)
+}
+
+const recordsFull = "alert records full"
+
+// An alert name keeps records for at most maxNameRecords groups, so a webhook
+// reads and decodes at most that many. A group that posts while the name
+// holds that many gets none: its push goes out as it would on an empty store,
+// it pairs nothing, and the relay logs that once per webhook.
+func TestAlertNameRecordsCapped(t *testing.T) {
+	const capped = 64 // the README names it
+	if maxNameRecords != capped {
+		t.Fatalf("maxNameRecords = %d, the README says %d", maxNameRecords, capped)
+	}
+	logs := captureLogs(t)
+	store := &groupReadCount{Store: state.NewMemoryStore()}
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerWith(t, srv.URL, store)
+	n := maxNameRecords + 5
+	for _, status := range []string{"firing", "resolved"} {
+		for i := range n {
+			a := fa{"X", fmt.Sprintf("i%03d", i), status}
+			before := len(acktest.Notifications(t, testutil.GetCalls(calls, mu)))
+			full := strings.Count(logs.String(), recordsFull)
+			store.take()
+			if w := postWith(t, h, "", ownGroup(a)); w.Code != http.StatusOK {
+				t.Fatalf("%s %s: %d %s", a.instance, status, w.Code, w.Body.String())
+			}
+			reads, most := store.take()
+			ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+			if len(ns) != before+1 {
+				t.Fatalf("%s %s: %d notifications, want its push alone", a.instance, status, len(ns)-before)
+			}
+			// The push is what the same webhook sends with no other group
+			// recorded.
+			alone, aloneCalls, aloneMu := testutil.MockPushWardServer(t)
+			if w := postWith(t, handlerAt(t, alone.URL), "", ownGroup(a)); w.Code != http.StatusOK {
+				t.Fatalf("%d %s", w.Code, w.Body.String())
+			}
+			assertSameRequest(t, ns[before], acktest.Notifications(t, testutil.GetCalls(aloneCalls, aloneMu))[0])
+			if reads > 3 || most > maxNameRecords+1 {
+				t.Errorf("%s %s: %d reads, the largest %d rows; want at most 3 of the records and the last push",
+					a.instance, status, reads, most)
+			}
+			if got := recordRows(t, store, "X"); got > maxNameRecords {
+				t.Errorf("%s %s: %d group records", a.instance, status, got)
+			}
+			want := 0
+			if status == "firing" && i >= maxNameRecords {
+				want = 1
+			}
+			if got := strings.Count(logs.String(), recordsFull) - full; got != want {
+				t.Errorf("%s %s: logged full %d times, want %d", a.instance, status, got, want)
+			}
+		}
+	}
+	// Each group's resolved push replaces its firing one.
+	if _, firing := appsFiring(acktest.Notifications(t, testutil.GetCalls(calls, mu))); firing["X"] != 0 {
+		t.Errorf("firing %v after everything resolved", firing)
+	}
+}
+
+// A name that already holds more records than the cap, which only groups
+// posting their first webhooks at the same moment leave, is read with the
+// group's own record and at most maxNameRecords in all.
+func TestAlertNameOverTheCapDecodesTheCap(t *testing.T) {
+	ctx := context.Background()
+	stateKey := text.SlugHash("grafana", "X", 6)
+	mem := state.NewMemoryStore()
+	for i := range 2 * maxNameRecords {
+		r := groupRecord{At: stamp(), Keys: map[string]keyRecord{
+			hashID(fmt.Sprintf("h%03d", i)): {Firing: []string{hashID(fmt.Sprintf("f%03d", i))}},
+		}}
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.Set(ctx, "grafana", testKey, stateKey, recordSub(fmt.Sprintf("g%03d", i)), raw, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := &Handler{clients: client.NewPool(srv.URL, nil), config: testConfig(), store: mem}
+	// The last by sub key, so the cap does not keep it for its place.
+	own := ""
+	for i := range 2 * maxNameRecords {
+		own = max(own, recordSub(fmt.Sprintf("g%03d", i)))
+	}
+
+	_, recs, _ := h.loadLast(ctx, testKey, stateKey, own, slog.Default())
+	if recs == nil {
+		t.Fatal("the group's own record not read")
+	}
+	if len(recs.all) != maxNameRecords || recs.all[own] == nil || len(recs.all[own].Keys) != 1 {
+		t.Fatalf("read %d records, want %d with the group's own", len(recs.all), maxNameRecords)
+	}
+	built := &groupRecord{At: stamp()}
+	recs.all[own] = built
+	h.reread(ctx, testKey, recs, slog.Default())
+	if len(recs.all) != maxNameRecords || recs.all[own] != built {
+		t.Errorf("read again %d records, want %d with the group's own as built", len(recs.all), maxNameRecords)
+	}
+
+	logs := captureLogs(t)
+	if w := postWith(t, handlerWith(t, srv.URL, mem), "", ownGroup(fire("X", "new"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if ns := acktest.Notifications(t, testutil.GetCalls(calls, mu)); len(ns) != 1 || ns[0].Metadata["instance"] != "new" {
+		t.Errorf("notifications = %+v, want the new group's push", ns)
+	}
+	if got := recordRows(t, mem, "X"); got != 2*maxNameRecords {
+		t.Errorf("%d group records, want the new group left without one", got)
+	}
+	if got := strings.Count(logs.String(), recordsFull); got != 1 {
+		t.Errorf("logged full %d times, want once: %s", got, logs)
+	}
+}
+
+// rowsAnswering stands in front of the mock server at url and answers status
+// to every notification without a push, counting them in rows. Everything
+// else reaches the mock server.
+func rowsAnswering(t *testing.T, url string, status int, rows *atomic.Int32) *httptest.Server {
+	t.Helper()
+	target, err := neturl.Parse(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/notifications" {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var n pushward.SendNotificationRequest
+			if json.Unmarshal(body, &n) == nil && !isPush(n) {
+				rows.Add(1)
+				http.Error(w, fmt.Sprintf(`{"status": %d}`, status), status)
+				return
+			}
+			r.Body = io.NopCloser(strings.NewReader(string(body)))
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A pairing row that keeps failing, which the client retries with backoff,
+// stops pairingWithin after the webhook arrived, so Grafana gets its answer
+// before the server's WriteTimeout though the push went through. The row cut
+// off is logged.
+func TestPairingRowRetriesStopInTime(t *testing.T) {
+	prev := pairingWithin
+	pairingWithin = 1500 * time.Millisecond
+	t.Cleanup(func() { pairingWithin = prev })
+	store := state.NewMemoryStore()
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	if w := postWith(t, handlerWith(t, srv.URL, store), "", firingWebhook(fire("X", "a"), fire("X", "b"))); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	var rows atomic.Int32
+	h := handlerWith(t, rowsAnswering(t, srv.URL, http.StatusServiceUnavailable, &rows).URL, store)
+	logs := captureLogs(t)
+	start := time.Now()
+	w := postWith(t, h, "", firingWebhook(resolve("X", "a"), fire("X", "b")))
+	took := time.Since(start)
+	if w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	// Without the bound the client's backoff alone takes 7.5s or more.
+	if took > pairingWithin+3*time.Second {
+		t.Errorf("answered after %s, want about %s", took, pairingWithin)
+	}
+	if rows.Load() == 0 {
+		t.Error("a's row was never tried")
+	}
+	if ns := acktest.Notifications(t, testutil.GetCalls(calls, mu)); len(ns) != 2 || !isPush(ns[1]) {
+		t.Errorf("notifications = %+v, want both pushes", ns)
+	}
+	if out := logs.String(); !strings.Contains(out, "failed to send pairing row") || !strings.Contains(out, context.DeadlineExceeded.Error()) {
+		t.Errorf("row cut off not logged: %s", out)
+	}
+}
+
+// Once a pairing row is refused, as the server refuses a send over the
+// account's quota, the webhook tries none of the rows after it, those of its
+// other alert names included, and logs once how many it left and that their
+// instances stay counted as firing.
+func TestPairingRowsStopAfterARefusal(t *testing.T) {
+	store := state.NewMemoryStore()
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerWith(t, srv.URL, store)
+	var resolved []fa
+	for _, a := range []fa{
+		fire("X", "i0"), fire("X", "i1"), fire("X", "i2"), fire("X", "i3"), fire("X", "i4"),
+		fire("Y", "j0"), fire("Y", "j1"), fire("Y", "j2"),
+	} {
+		if w := postWith(t, h, "", ownGroup(a)); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		resolved = append(resolved, resolve(a.name, a.instance))
+	}
+	before := len(acktest.Notifications(t, testutil.GetCalls(calls, mu)))
+	var rows atomic.Int32
+	refused := handlerWith(t, rowsAnswering(t, srv.URL, http.StatusForbidden, &rows).URL, store)
+	logs := captureLogs(t)
+	// Each name's push names one instance, and the other four of X and two
+	// of Y need a row.
+	if w := postWith(t, refused, "", firingWebhook(resolved...)); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))[before:]
+	if len(ns) != 2 || !isPush(ns[0]) || ns[0].Title != "X" || !isPush(ns[1]) || ns[1].Title != "Y" {
+		t.Fatalf("notifications = %+v, want the pushes of X and Y", ns)
+	}
+	if n := rows.Load(); n != 1 {
+		t.Errorf("%d rows tried, want the first one alone", n)
+	}
+	out := logs.String()
+	if strings.Count(out, "pairing rows dropped after a failed one") != 1 ||
+		!strings.Contains(out, "rows=5") || !strings.Contains(out, "instances_left_firing=5") || !strings.Contains(out, "instances_left_resolved=0") {
+		t.Errorf("rows left not logged once as 5 left firing: %s", out)
+	}
+}
