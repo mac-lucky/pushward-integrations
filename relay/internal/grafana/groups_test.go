@@ -212,14 +212,18 @@ func TestAppsCountGroupsOfOneNameOnOneInstance(t *testing.T) {
 }
 
 // testGroupSequence posts each step's webhook to a handler on store and checks
-// the pushes it sent and what the apps count afterwards.
-func testGroupSequence(t *testing.T, labels func(string) string, count func(int, map[string]int) int, store state.Store, steps []groupStep) {
+// the pushes it sent and what the apps count afterwards. Before the steps
+// numbered in aged, StaleTimeout passes: store is an agingStore then.
+func testGroupSequence(t *testing.T, labels func(string) string, count func(int, map[string]int) int, store state.Store, steps []groupStep, aged ...int) {
 	t.Helper()
 	srv, calls, mu := testutil.MockPushWardServer(t)
 	h := handlerWith(t, srv.URL, store)
 	firing := map[string]int{}
 	last, seen := "", 0
 	for i, step := range steps {
+		if slices.Contains(aged, i+1) {
+			store.(*agingStore).age(t)
+		}
 		if w := postWith(t, h, "", groupWebhook(labels, step.mount, step.alerts...)); w.Code != http.StatusOK {
 			t.Fatalf("step %d: %d %s", i+1, w.Code, w.Body.String())
 		}
@@ -341,6 +345,74 @@ func TestPolicyChangeLeavesNoAlertFiring(t *testing.T) {
 		}
 		if _, firing := appsFiring(acktest.Notifications(t, testutil.GetCalls(calls, mu))); firing["X"] != step.want {
 			t.Errorf("step %d: firing %v, want X %d", i+1, firing, step.want)
+		}
+	}
+}
+
+// quietSequences are webhooks of groups of X in which the group that filed
+// the apps' newest notification on a host goes quiet, while another group
+// keeps firing there for longer than StaleTimeout through its repeats. Before
+// the steps in aged, StaleTimeout passes: every row nothing wrote since the
+// last of them is gone, the quiet group's record among them.
+var quietSequences = []struct {
+	name  string
+	steps []groupStep
+	aged  []int
+}{
+	{"the group that filed it resolved", []groupStep{
+		{"root", []ga{gf("h1/root"), gf("h2/root")}, 1},
+		{"data", []ga{gf("h2/data")}, 2},
+		{"data", []ga{gr("h2/data")}, 2},
+		{"root", []ga{gf("h1/root"), gf("h2/root")}, 2},
+		{"root", []ga{gf("h1/root"), gf("h2/root")}, 2},
+		{"root", []ga{gr("h2/root"), gf("h1/root")}, 1},
+		{"root", []ga{gr("h1/root")}, 0},
+	}, []int{4, 5, 6}},
+	{"the group that filed it resolved, the other's push names another host", []groupStep{
+		{"data", []ga{gf("a0/data"), gf("h1/data")}, 1},
+		{"root", []ga{gf("h1/root")}, 2},
+		{"root", []ga{gr("h1/root")}, 2},
+		{"data", []ga{gf("a0/data"), gf("h1/data")}, 2},
+		{"data", []ga{gf("a0/data"), gf("h1/data")}, 2},
+		{"data", []ga{gr("h1/data"), gf("a0/data")}, 1},
+		{"data", []ga{gr("a0/data")}, 0},
+	}, []int{4, 5, 6}},
+	// A policy change moves the alerts of two groups into one, whose push
+	// names one of them.
+	{"two groups move into one", []groupStep{
+		{"g0", []ga{gf("h0/root")}, 1},
+		{"g1", []ga{gf("h1/root")}, 2},
+		{"new", []ga{gf("h0/root"), gf("h1/root")}, 2},
+		{"new", []ga{gf("h0/root"), gf("h1/root")}, 2},
+		{"new", []ga{gr("h1/root"), gf("h0/root")}, 1},
+		{"new", []ga{gr("h0/root")}, 0},
+	}, []int{4, 5}},
+	{"five groups move into one that resolves at once", []groupStep{
+		{"g0", []ga{gf("h0/root")}, 1},
+		{"g1", []ga{gf("h1/root")}, 2},
+		{"g2", []ga{gf("h2/root")}, 3},
+		{"g3", []ga{gf("h3/root")}, 4},
+		{"g4", []ga{gf("h4/root")}, 5},
+		{"new", []ga{gf("h0/root"), gf("h1/root"), gf("h2/root"), gf("h3/root"), gf("h4/root")}, 5},
+		{"new", []ga{gf("h0/root"), gf("h1/root"), gf("h2/root"), gf("h3/root"), gf("h4/root")}, 5},
+		{"new", []ga{gr("h0/root"), gr("h1/root"), gr("h2/root"), gr("h3/root"), gr("h4/root")}, 0},
+	}, []int{7, 8}},
+}
+
+// The notification a group filed on an instance stays known after that group
+// went quiet and its record expired, while another group fires there: the
+// group that fires keeps it in its own record, which its repeats keep alive,
+// so the instance is paired once it resolves.
+func TestQuietGroupsNotificationOutlivesItsRecord(t *testing.T) {
+	for _, set := range groupLabelSets[:2] {
+		for _, seq := range quietSequences {
+			t.Run(set.name+"/"+seq.name, func(t *testing.T) {
+				store := &agingStore{MemoryStore: state.NewMemoryStore(), written: map[string]bool{}}
+				testGroupSequence(t, set.labels, set.count, store, seq.steps, seq.aged...)
+				if open := recordedOpen(t, store, "X"); len(open) > 0 {
+					t.Errorf("recorded as firing in the apps after every alert resolved: %v", open)
+				}
+			})
 		}
 	}
 }
@@ -472,6 +544,31 @@ func TestGroupRecordBounded(t *testing.T) {
 	ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
 	if _, firing := appsFiring(ns); firing["X"] != 1 || ns[0].Metadata["instance"] != "i000" {
 		t.Errorf("firing %v, push filed under %q; want X once, under i000", firing, ns[0].Metadata["instance"])
+	}
+}
+
+// A group that lists more instances firing than its record holds keeps the
+// one the apps count as firing in it, ahead of those that only fire, so that
+// instance is paired when it resolves.
+func TestGroupRecordKeepsWhatTheAppsCountFiring(t *testing.T) {
+	srv, calls, mu := testutil.MockPushWardServer(t)
+	h := handlerAt(t, srv.URL)
+	var alerts []fa
+	for i := range 300 {
+		alerts = append(alerts, fire("X", fmt.Sprintf("i%03d", i)))
+	}
+	for i, want := range []string{"i000", "i001"} {
+		if w := postWith(t, h, "", firingWebhookWith(labelSets[1].labels, alerts...)); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		ns := acktest.Notifications(t, testutil.GetCalls(calls, mu))
+		if _, firing := appsFiring(ns); firing["X"] != 1 {
+			t.Errorf("step %d: firing %v, want X once", i+1, firing)
+		}
+		if named := ns[i].Metadata["instance"]; named != want {
+			t.Errorf("step %d: push filed under %q, want %q", i+1, named, want)
+		}
+		alerts[0] = resolve("X", "i000")
 	}
 }
 

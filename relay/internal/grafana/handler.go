@@ -610,8 +610,11 @@ func (h *Handler) setState(ctx context.Context, userKey, stateKey, sub string, c
 // apps file their notifications together. Each group keeps a record of the
 // alerts it lists firing and of the notifications it filed, by instance, and
 // the records of all the name's groups tell whether anything still fires
-// under an instance and whether the apps count it. An instance gets a pairing
-// row only once nothing fires there in any group, and a resolved push about an
+// under an instance and whether the apps count it. A group that fires under
+// an instance copies into its own record the newest notification another
+// group filed there while it reads as firing, so the group's repeats keep it
+// known after the other group's record expired. An instance gets a pairing row
+// only once nothing fires there in any group, and a resolved push about an
 // instance where another group still fires is followed by a notification
 // without a push that files it as firing again.
 const (
@@ -819,20 +822,26 @@ func (rs records) listedBefore(sub, fp string, at int64) bool {
 	return false
 }
 
-// open reports whether the newest notification filed under the instance key
-// id reads as firing in the apps. A tie counts as firing.
-func (rs records) open(id string) bool {
-	var newest int64
-	open := false
+// newest returns when the newest notification filed under the instance key id
+// was sent, 0 for none, and whether it reads as firing in the apps. A tie
+// counts as firing.
+func (rs records) newest(id string) (sent int64, open bool) {
 	for _, r := range rs {
 		k := r.Keys[id]
 		switch {
-		case k.Sent > newest:
-			newest, open = k.Sent, k.Open
-		case k.Sent == newest && k.Sent > 0 && k.Open:
+		case k.Sent > sent:
+			sent, open = k.Sent, k.Open
+		case k.Sent == sent && k.Sent > 0 && k.Open:
 			open = true
 		}
 	}
+	return sent, open
+}
+
+// open reports whether the newest notification filed under the instance key
+// id reads as firing in the apps.
+func (rs records) open(id string) bool {
+	_, open := rs.newest(id)
 	return open
 }
 
@@ -854,76 +863,88 @@ func (rs *nameRecords) open(value string) bool { return rs != nil && rs.all.open
 func (rs *nameRecords) fires(value string) bool { return rs != nil && rs.all.fires(hashID(value)) }
 
 // next makes the group's record what g leaves: the alerts g lists firing, by
-// instance, the notifications the group filed before, pinned as one the apps
-// count as firing unless the group filed one there since, and the alerts g
+// instance; the notifications the group filed before, pinned as one the apps
+// count as firing unless the group filed one there since; where g lists an
+// alert firing, the newest notification any group filed there when it reads
+// as firing, so the webhooks of a group that fires there keep it known after
+// the group that filed it went quiet and its record expired; and the alerts g
 // reports resolved that the record of another group, written before, still
 // lists firing. Grafana lists every firing alert of a group in each webhook,
-// so an alert the group listed before and g does not list has left it.
+// so an alert the group listed before and g does not list has left it. Past
+// the caps the record keeps the instances the apps count as firing first,
+// then those where g lists alerts firing, each in the order of keys.
 func (rs *nameRecords) next(g *alertGroup, keys instanceKeys, pinned *instanceKey, log *slog.Logger) {
 	prev := rs.all[rs.sub]
 	r := &groupRecord{At: stamp(), Keys: map[string]keyRecord{}, Gone: map[string]int64{}}
-	capped := false
+	// all is the record without its caps, ids its instances in order.
+	all := map[string]keyRecord{}
+	var ids []string
+	put := func(id string, k keyRecord) {
+		if _, ok := all[id]; !ok {
+			ids = append(ids, id)
+		}
+		all[id] = k
+	}
 	byKey := make(map[string][]string, len(keys))
 	for _, a := range g.firing {
 		if _, v := keyOf(a); v != "" {
 			byKey[v] = append(byKey[v], hashID(a.Fingerprint))
 		}
 	}
-	alerts := 0
-	// Instances the apps count as firing first: the push names one of them
-	// when it can.
-	for _, open := range []bool{true, false} {
-		for _, k := range keys {
-			fps := byKey[k.value]
-			if len(fps) == 0 || (rs.open(k.value) || (pinned != nil && k.value == pinned.value)) != open {
-				continue
-			}
-			room := maxRecordAlerts - alerts
-			if len(r.Keys) == maxRecordKeys || room == 0 {
-				capped = true
-				continue
-			}
-			if len(fps) > room {
-				fps, capped = fps[:room], true
-			}
-			r.Keys[hashID(k.value)] = keyRecord{Firing: fps}
-			alerts += len(fps)
+	for _, k := range keys {
+		if fps := byKey[k.value]; len(fps) > 0 {
+			put(hashID(k.value), keyRecord{Firing: fps})
 		}
 	}
 	if prev != nil {
-		// Open ones first: one left out keeps its instance counted as firing.
-		var ids []string
-		for id, k := range prev.Keys {
-			if k.Sent > 0 {
-				ids = append(ids, id)
+		for _, id := range slices.Sorted(maps.Keys(prev.Keys)) {
+			if p := prev.Keys[id]; p.Sent > 0 {
+				k := all[id]
+				k.Sent, k.Open = p.Sent, p.Open
+				put(id, k)
 			}
-		}
-		slices.SortFunc(ids, func(a, b string) int {
-			if prev.Keys[a].Open != prev.Keys[b].Open {
-				if prev.Keys[a].Open {
-					return -1
-				}
-				return 1
-			}
-			return strings.Compare(a, b)
-		})
-		for _, id := range ids {
-			k, ok := r.Keys[id]
-			if !ok && len(r.Keys) == maxRecordKeys {
-				capped = true
-				continue
-			}
-			k.Sent, k.Open = prev.Keys[id].Sent, prev.Keys[id].Open
-			r.Keys[id] = k
 		}
 		maps.Copy(r.Gone, prev.Gone)
 	}
-	if pinned != nil {
-		id := hashID(pinned.value)
-		if k, ok := r.Keys[id]; k.Sent == 0 && (ok || len(r.Keys) < maxRecordKeys) {
-			k.Sent, k.Open = 1, true
-			r.Keys[id] = k
+	for id, k := range all {
+		if sent, open := rs.all.newest(id); len(k.Firing) > 0 && open && sent > k.Sent {
+			k.Sent, k.Open = sent, true
+			all[id] = k
 		}
+	}
+	if pinned != nil {
+		if id := hashID(pinned.value); all[id].Sent == 0 {
+			k := all[id]
+			k.Sent, k.Open = 1, true
+			put(id, k)
+		}
+	}
+	rank := func(id string) int {
+		switch k := all[id]; {
+		case k.Sent > 0 && k.Open:
+			return 0
+		case len(k.Firing) > 0:
+			return 1
+		}
+		return 2
+	}
+	slices.SortStableFunc(ids, func(a, b string) int { return cmp.Compare(rank(a), rank(b)) })
+	capped := false
+	alerts := 0
+	for _, id := range ids {
+		if len(r.Keys) == maxRecordKeys {
+			capped = true
+			break
+		}
+		k := all[id]
+		if room := maxRecordAlerts - alerts; len(k.Firing) > room {
+			k.Firing, capped = k.Firing[:room], true
+		}
+		if len(k.Firing) == 0 && k.Sent == 0 {
+			continue
+		}
+		r.Keys[id] = k
+		alerts += len(k.Firing)
 	}
 	for _, a := range g.resolved {
 		if fp := hashID(a.Fingerprint); rs.all.listedBefore(rs.sub, fp, r.At) {
