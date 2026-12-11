@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -331,8 +332,8 @@ func testFiringSequence(t *testing.T, query string, labels func(string) string, 
 	// Every sequence ends with everything resolved, which leaves nothing to
 	// pair later.
 	for _, r := range store.Rows() {
-		if r.SubKey == "open" {
-			t.Errorf("open row %s left: %s", r.Key, r.Value)
+		if strings.HasPrefix(r.SubKey, recordSubPrefix) {
+			t.Errorf("group record %s left: %s", r.Key, r.Value)
 		}
 	}
 }
@@ -561,14 +562,30 @@ func TestPairingOutlivesTheCaller(t *testing.T) {
 	if _, firing := appsFiring(ns); !maps.Equal(firing, map[string]int{"X": 1}) {
 		t.Errorf("firing %v, want b alone", firing)
 	}
-	rows, err := store.GetGroup(context.Background(), "grafana", testKey, text.SlugHash("grafana", "X", 6))
+	if open := recordedOpen(t, store, "X"); !slices.Equal(open, []string{hashID("b")}) {
+		t.Errorf("recorded as firing in the apps: %v, want b alone", open)
+	}
+}
+
+// recordedOpen lists the instance keys of the alert name that its group
+// records tell the apps count as firing.
+func recordedOpen(t *testing.T, store state.Store, alertname string) []string {
+	t.Helper()
+	rows, err := store.GetGroup(context.Background(), "grafana", testKey, text.SlugHash("grafana", alertname, 6))
 	if err != nil {
 		t.Fatal(err)
 	}
+	rs := decodeRecords(rows, "", slog.Default())
 	var open []string
-	if err := json.Unmarshal(rows[openSub], &open); err != nil || !slices.Equal(open, []string{openID("b")}) {
-		t.Errorf("open row %s (%v), want b alone", rows[openSub], err)
+	for _, r := range rs {
+		for id := range r.Keys {
+			if rs.open(id) && !slices.Contains(open, id) {
+				open = append(open, id)
+			}
+		}
 	}
+	slices.Sort(open)
+	return open
 }
 
 // The rows of every alert name follow the webhook's last push, in the order
@@ -595,10 +612,9 @@ func TestPairingRowsFollowEveryPush(t *testing.T) {
 
 // Two notification groups of one alert name that fire on the same instance
 // (a policy grouped by a label other than instance) share the key the apps
-// file that instance under. A resolve in one group then answers the other
-// group's push as well: the apps can count the alert as resolved while the
-// other group still fires it, until that group's next repeat or change sends
-// its push again. The README names this case.
+// file that instance under. A resolve in one group leaves the instance
+// counted as firing while the other group still fires there, and h2, which
+// the first group's push names once h1 resolves in it, is counted next to it.
 func TestTwoGroupsOfOneNameOnOneInstance(t *testing.T) {
 	labels := func(i string) string {
 		host, mount, _ := strings.Cut(i, "/")
@@ -615,10 +631,10 @@ func TestTwoGroupsOfOneNameOnOneInstance(t *testing.T) {
 	}{
 		{webhook("a", fire("X", "h1/a"), fire("X", "h2/a")), map[string]int{"X": 1}},
 		{webhook("b", fire("X", "h1/b")), map[string]int{"X": 1}},
-		{webhook("a", resolve("X", "h1/a"), fire("X", "h2/a")), map[string]int{"X": 1}},
 		// h1/b still fires.
-		{webhook("a", resolve("X", "h2/a")), map[string]int{}},
-		// Its group's repeat sends it again.
+		{webhook("a", resolve("X", "h1/a"), fire("X", "h2/a")), map[string]int{"X": 2}},
+		{webhook("a", resolve("X", "h2/a")), map[string]int{"X": 1}},
+		// Its group's repeat, after the other group's push, sends it again.
 		{webhook("b", fire("X", "h1/b")), map[string]int{"X": 1}},
 		{webhook("b", resolve("X", "h1/b")), map[string]int{}},
 	} {
@@ -716,6 +732,7 @@ func TestPairingRowsCapped(t *testing.T) {
 		resolved = append(resolved, resolve("X", inst))
 	}
 	before := len(acktest.Notifications(t, testutil.GetCalls(calls, mu)))
+	logs := captureLogs(t)
 	if w := postWith(t, h, "", firingWebhook(resolved...)); w.Code != http.StatusOK {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
@@ -732,6 +749,9 @@ func TestPairingRowsCapped(t *testing.T) {
 	}
 	if _, firing := appsFiring(ns); firing["X"] != 40-1-capped {
 		t.Errorf("firing %v, want %d instances left", firing, 40-1-capped)
+	}
+	if !strings.Contains(logs.String(), "pairing rows capped, instances left firing in the apps") {
+		t.Errorf("cap not logged: %s", logs)
 	}
 }
 
@@ -896,23 +916,20 @@ func TestGroupedPushLinksTheNamedInstance(t *testing.T) {
 	})
 }
 
-// The record of instances the apps count as firing keeps maxOpenKeys of
-// them. One past that is left out, and set says so; one already listed
-// stays.
-func TestOpenKeysCapped(t *testing.T) {
-	open := openKeys{}
-	for i := range maxOpenKeys {
-		if !open.set(&instanceKey{value: fmt.Sprintf("i%03d", i), firing: true}) {
+// A group's record keeps maxRecordKeys instances. A notification filed under
+// one past that is left out, and mark says so; one already listed stays.
+func TestGroupRecordCapped(t *testing.T) {
+	rs := &nameRecords{stateKey: "x", sub: recordSub("g"), all: records{}}
+	rs.next(&alertGroup{alertname: "X"}, nil, nil, slog.Default())
+	for i := range maxRecordKeys {
+		if !rs.mark(&instanceKey{value: fmt.Sprintf("i%03d", i)}, stamp(), true) {
 			t.Fatalf("key %d left out below the cap", i)
 		}
 	}
-	if open.set(&instanceKey{value: "new", firing: true}) || open.has("new") {
+	if rs.mark(&instanceKey{value: "new"}, stamp(), true) || rs.open("new") {
 		t.Error("a key past the cap was recorded")
 	}
-	if !open.set(&instanceKey{value: "i000", firing: true}) || !open.has("i000") {
-		t.Error("a key already listed was reported left out")
-	}
-	if !open.set(&instanceKey{value: "i000"}) || open.has("i000") || len(open) != maxOpenKeys-1 {
-		t.Error("a resolved key stayed listed")
+	if !rs.mark(&instanceKey{value: "i000"}, stamp(), false) || rs.open("i000") || len(rs.all[rs.sub].Keys) != maxRecordKeys {
+		t.Error("a key already listed was reported left out, or stayed firing")
 	}
 }
