@@ -291,7 +291,13 @@ Bridges call the public pushward-server REST surface - `POST`/`PATCH /activities
 5. **Add a `Dockerfile`** that builds from the repo root and `COPY`s `shared/` (copy an existing bridge's Dockerfile).
 6. **Wire CI/CD.** Add the bridge to the loop in the `changes` job of `.github/workflows/ci.yml`, and a `<bridge>` job + tag pattern `<bridge>/v*` in `release.yml`.
 
-To add a **provider to the relay** instead, see the "Adding a New Relay Provider" guide in [`CLAUDE.md`](./CLAUDE.md) and the [relay README](./relay/).
+## Adding a provider to the relay
+
+1. **Write the handler.** `relay/internal/<provider>/handler.go` exposes `RegisterRoutes(api huma.API, ...)` with one `humautil.RegisterWebhook` call per route. Return a `*Handler` when it implements `lifecycle.EnderProvider` (activities that end in two phases).
+2. **Add its config.** In `relay/internal/config/config.go`, a struct that embeds `BaseProviderConfig`, which carries `Enabled`.
+3. **Register it.** In `relay/cmd/pushward-relay/providers.go`, check `cfg.Providers.<Provider>.Enabled`, call `RegisterRoutes` with the store `registerProviders` was given (it hashes tenant keys, so never open another one), then `collectEnder(h)`.
+4. **Add fixtures.** Sample payloads for the handler tests go in `relay/testdata/<provider>/`.
+5. **Document it** in the provider table of the [relay README](./relay/README.md). CI needs no change.
 
 ## Troubleshooting
 
